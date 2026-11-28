@@ -13,6 +13,8 @@ import { useStreamContext } from './StandaloneWatch.js';
 import { hostFromMetadata } from '../../lib/dataTrust.js';
 import { chatLook, DEFAULT_STICKERS, ownsStickers, stickerIdOf, stickerText, type PinnedChat } from '../../lib/pointsShop.js';
 import { useChannelSupporters, useCosmetics, usePinnedChat, useShopCatalog } from '../../hooks/useShopData.js';
+import { useChannelMembership } from '../../hooks/useChannelMembership.js';
+import { memberBadgeText, membersOnlyChatOf, nameColor, visibleInChat, type MemberLook } from '../../lib/memberships.js';
 
 const QUICK_EMOJIS = ['👍','❤️','😂','🔥','👏','😮','🙌','💯','🎉','🤔','😎','✋'];
 
@@ -65,6 +67,11 @@ export interface ChatBubbleProps {
   stickers?: Readonly<Record<string, string>>;
   /** A highlighted message (points shop): it stands out. */
   highlight?: boolean;
+  /** The author is a member of the room's channel (from the server): a member
+   *  badge with their months, and the member colour (over a bought one). */
+  member?: MemberLook | null;
+  /** The channel's sticker set is its members' (member emotes on). */
+  memberEmotes?: boolean;
   liveLabels?: Partial<LiveLabels>;
 }
 
@@ -74,14 +81,15 @@ export interface ChatBubbleProps {
  * supporters. A line that is exactly `:st-<id>:` is a big sticker when the
  * author owns the host's sticker set, else plain text.
  */
-export function ChatBubble({ id, identity, name, text, localName, onModerate, host, supporters, stickers = DEFAULT_STICKERS, highlight = false, liveLabels: labels }: ChatBubbleProps) {
+export function ChatBubble({ id, identity, name, text, localName, onModerate, host, supporters, stickers = DEFAULT_STICKERS, highlight = false, member = null, memberEmotes = false, liveLabels: labels }: ChatBubbleProps) {
   const L = liveLabels(labels);
   const avatar = useHiveAvatar(identity, 'small');
   const cosmetics = useCosmetics(identity);
   const look = chatLook(cosmetics);
   const supporter = !!supporters && supporters.includes(identity.toLowerCase());
   const stickerId = stickerIdOf(text, stickers);
-  const sticker = stickerId && ownsStickers(cosmetics, host) ? stickers[stickerId] : null;
+  const sticker = stickerId && (ownsStickers(cosmetics, host) || (!!member && memberEmotes)) ? stickers[stickerId] : null;
+  const color = nameColor(member, look.color);
   const segments = parseMentions(text);
   // Highlight this bubble if the local user is mentioned (match on display name or identity)
   const isMentioned = localName && segments.some(
@@ -92,9 +100,18 @@ export function ChatBubble({ id, identity, name, text, localName, onModerate, ho
   const nameContent = (
     <>
       {look.badge && <span className="hh-chat__badge" aria-hidden="true">{look.badge}</span>}
-      {look.color
-        ? <span className="hh-chat__name-tint" style={{ '--hh-tint': look.color } as CSSProperties}>{name}</span>
+      {color
+        ? <span className="hh-chat__name-tint" style={{ '--hh-tint': color } as CSSProperties}>{name}</span>
         : name}
+      {member && (
+        <span
+          className="hh-chat__member"
+          style={member.color ? { '--hh-tint': member.color } as CSSProperties : undefined}
+          title={fillLabel(L.memberTitle, { badge: member.badgeName || L.memberBadgeDefault, months: member.months })}
+        >
+          {memberBadgeText(member, L)}
+        </span>
+      )}
       {supporter && <span className="hh-chat__supporter" title={L.supporterMark} aria-label={L.supporterMark} role="img">🏅</span>}
     </>
   );
@@ -132,7 +149,7 @@ export function ChatBubble({ id, identity, name, text, localName, onModerate, ho
   );
 }
 
-const SYSTEM_ICONS = { raid: '🚀', reward: '🎁', bounty: '🎯', bountydone: '🏆' } as const;
+const SYSTEM_ICONS = { raid: '🚀', reward: '🎁', bounty: '🎯', bountydone: '🏆', member: '🎉' } as const;
 
 /** A line the server wrote: a raid, a reward redeemed, a bounty put up or done
  *  (a highlight is the viewer's own message, drawn by ChatBubble). */
@@ -142,6 +159,7 @@ export function ChatSystemLine({ msg, liveLabels: labels }: { msg: ChatMessage; 
   if (!sys || sys.kind === 'highlight') return null;
   const points = sys.kind === 'bounty' || sys.kind === 'bountydone' ? sys.points.toLocaleString('en-US') : '';
   const text = sys.kind === 'raid' ? fillLabel(L.raidLine, { name: sys.from, count: sys.viewers })
+    : sys.kind === 'member' ? fillLabel(L.memberLine, { name: sys.from })
     : sys.kind === 'reward' ? fillLabel(L.rewardLine, { name: sys.from, title: sys.title })
       : fillLabel(sys.kind === 'bounty' ? L.bountyLine : L.bountyDoneLine, { name: sys.from, title: sys.title, points });
   return (
@@ -285,12 +303,37 @@ export function ChatPanel({ onClose, isGuest = false, readOnly = false, readOnly
   const pin = usePinnedChat(metadata);
   const supporters = useChannelSupporters(host);
   const stickers = useShopCatalog()?.stickers ?? DEFAULT_STICKERS;
-  const myStickers = ownsStickers(useCosmetics(localParticipant?.identity), host);
+  // Channel memberships: the member look on lines, members-only chat, member emotes.
+  const { membership } = useChannelMembership(host);
+  const memberEmotes = !!membership?.perks?.emotes;
+  const amMember = !!membership?.you?.member;
+  const membersOnly = membersOnlyChatOf(metadata);
+  const myStickers = ownsStickers(useCosmetics(localParticipant?.identity), host) || (amMember && memberEmotes);
   // Host-appointed moderators can moderate too (see useModerators).
   const { moderators, isCurrentUserMod } = useModerators();
   const canModerate = isHost || isCurrentUserMod;
   const [modTarget, setModTarget] = useState<ModTarget | null>(null);
-  const canChat = readOnly ? false : (permissions ? (permissions.canPublishData ?? false) : !isGuest);
+  const localIdentity = localParticipant?.identity ?? '';
+  const amHost = isHost || (!!host && localIdentity.replace(/~watch$/, '') === host);
+  // While only members may chat, everyone else reads (the server refuses their lines too).
+  const membersOnlyLocked = membersOnly && !amHost && !isCurrentUserMod && !amMember;
+  const canChat = readOnly || membersOnlyLocked ? false : (permissions ? (permissions.canPublishData ?? false) : !isGuest);
+  const { apiBaseUrl: chatApi, apiClient: chatClient } = useHangoutsContext();
+  const [toggling, setToggling] = useState(false);
+  const toggleMembersOnly = async () => {
+    const roomName = streamRoom;
+    if (!roomName || toggling) return;
+    setToggling(true);
+    try {
+      const token = chatClient.getSessionToken();
+      await fetch(`${chatApi}/rooms/${encodeURIComponent(roomName)}/members-only`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        body: JSON.stringify({ chat: !membersOnly }),
+      });
+    } catch { /* the room metadata shows what really is */ } finally { setToggling(false); }
+  };
+  const showMembersToggle = amHost && !!streamRoom && (membersOnly || (!!membership?.enabled && !!membership.perks?.chatOnly));
   // The running poll sits above the messages; finished ones are entries among
   // them, at the time they ended, and stay there (folded after five minutes).
   const polls = usePolls(showPolls && streamRoom ? streamRoom : '', { history: showPolls && !!streamRoom });
@@ -298,13 +341,16 @@ export function ChatPanel({ onClose, isGuest = false, readOnly = false, readOnly
     type Line = { kind: 'msg'; msg: typeof messages[number] } | { kind: 'poll'; poll: PollView };
     const out: Line[] = [];
     let r = 0;
-    for (const msg of messages) {
+    const shown = membersOnly
+      ? messages.filter((m) => visibleInChat(m, { membersOnly, host, mods: moderators, local: localIdentity }))
+      : messages;
+    for (const msg of shown) {
       while (r < polls.results.length && endedAt(polls.results[r]) <= msg.timestamp) out.push({ kind: 'poll', poll: polls.results[r++] });
       out.push({ kind: 'msg', msg });
     }
     while (r < polls.results.length) out.push({ kind: 'poll', poll: polls.results[r++] });
     return out;
-  }, [messages, polls.results]);
+  }, [messages, polls.results, membersOnly, host, moderators, localIdentity]);
 
   // The name to match against incoming @mentions for highlight
   const localName = localParticipant
@@ -388,6 +434,19 @@ export function ChatPanel({ onClose, isGuest = false, readOnly = false, readOnly
       )}
       <div className="hh-chat__header">
         <span className="hh-chat__title">Chat</span>
+        {membersOnly && !showMembersToggle && <span className="hh-chat__members-only" role="status">🔒 {L.membersOnlyChatOn}</span>}
+        {showMembersToggle && (
+          <button
+            type="button"
+            className={`hh-chat__members-toggle${membersOnly ? ' is-on' : ''}`}
+            aria-pressed={membersOnly}
+            disabled={toggling}
+            onClick={() => void toggleMembersOnly()}
+            title={membersOnly ? 'Open the chat to everyone again' : 'Only your members can chat'}
+          >
+            🔒 {L.membersOnlyChatOn}
+          </button>
+        )}
         {onClose && (
           <button
             className="hh-chat__collapse"
@@ -433,6 +492,8 @@ export function ChatPanel({ onClose, isGuest = false, readOnly = false, readOnly
               supporters={supporters}
               stickers={stickers}
               highlight={msg.system?.kind === 'highlight'}
+              member={msg.member ?? null}
+              memberEmotes={memberEmotes}
               liveLabels={liveLabelsProp}
               onModerate={canModerate && msg.identity !== hostIdentity && msg.identity !== localParticipant?.identity ? setModTarget : undefined}
             />
@@ -443,9 +504,9 @@ export function ChatPanel({ onClose, isGuest = false, readOnly = false, readOnly
         /* An EMPTY notice means "render nothing" — `??` only falls back on
            undefined, so passing '' previously produced an empty prompt box
            that still carried its border and read as an input field. */
-        readOnlyNotice === '' ? null : (
+        readOnlyNotice === '' && !membersOnlyLocked ? null : (
           <div className="hh-chat__guest-prompt">
-            {readOnlyNotice ?? '🔒 Sign in with Hive to chat.'}
+            {membersOnlyLocked && !readOnly ? L.membersOnlyChat : (readOnlyNotice ?? '🔒 Sign in with Hive to chat.')}
           </div>
         )
       ) : (

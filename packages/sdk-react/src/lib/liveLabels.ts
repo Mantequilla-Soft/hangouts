@@ -56,6 +56,22 @@ export interface LiveLabels {
   supporterMark: string;
   /** The sticker row in the emoji tray. */
   stickersRow: string;
+  /** Channel memberships. The member badge when the creator named none. */
+  memberBadgeDefault: string;
+  /** {months}: next to the badge name, how long they are a member. */
+  memberMonths: string;
+  /** {badge} {months}: the badge's tooltip. */
+  memberTitle: string;
+  /** {name}: the chat line when someone becomes a member. */
+  memberLine: string;
+  /** In place of the composer while only members may chat. */
+  membersOnlyChat: string;
+  /** Over the messages while only members may chat. */
+  membersOnlyChatOn: string;
+  /** The tag on a members-only poll. */
+  membersOnlyPoll: string;
+  /** On a members-only poll, for viewers who are not members. */
+  membersOnlyVote: string;
 }
 
 export const DEFAULT_LIVE_LABELS: LiveLabels = {
@@ -91,6 +107,14 @@ export const DEFAULT_LIVE_LABELS: LiveLabels = {
   pinnedTag: 'Pinned',
   supporterMark: 'Channel supporter',
   stickersRow: 'Stickers',
+  memberBadgeDefault: 'Member',
+  memberMonths: '{months} mo',
+  memberTitle: '{badge}: member for {months} months',
+  memberLine: '@{name} just became a member!',
+  membersOnlyChat: '🔒 Only members of this channel can chat right now.',
+  membersOnlyChatOn: 'Members-only chat',
+  membersOnlyPoll: 'Members only',
+  membersOnlyVote: 'Only members of this channel can take part.',
 };
 
 export function liveLabels(labels?: Partial<LiveLabels>): LiveLabels {

@@ -1,3 +1,5 @@
+import { parseMemberLook, type MemberLook } from './memberships.js';
+
 /**
  * Pure helpers for the chat backlog: the server keeps the last few hundred
  * lines of a live room (GET /rooms/:name/chat) so a reload or a late joiner
@@ -14,7 +16,9 @@ export type ChatSystemInfo =
   /** The viewer's own message, standing out; pinned on top until `until` (ms). */
   | { kind: 'highlight'; from: string; until?: number }
   | { kind: 'reward'; from: string; title: string }
-  | { kind: 'bounty' | 'bountydone'; from: string; title: string; points: number };
+  | { kind: 'bounty' | 'bountydone'; from: string; title: string; points: number }
+  /** Someone just became a member of the channel (with its badge name and their months). */
+  | { kind: 'member'; from: string; badge?: string; months: number };
 
 export type ChatSystemKind = ChatSystemInfo['kind'];
 
@@ -36,6 +40,10 @@ export function parseSystemInfo(raw: unknown): ChatSystemInfo | null {
     case 'reward': return { kind: 'reward', from, title };
     case 'bounty':
     case 'bountydone': return { kind: s.kind, from, title, points: Math.max(0, finite(s.points) ?? 0) };
+    case 'member': {
+      const badge = typeof s.badge === 'string' ? s.badge.slice(0, 24) : '';
+      return { kind: 'member', from, ...(badge ? { badge } : {}), months: Math.max(0, Math.floor(finite(s.months) ?? 0)) };
+    }
     default: return null;
   }
 }
@@ -47,6 +55,8 @@ export interface BacklogLine {
   text: string;
   timestamp: number;
   system?: ChatSystemInfo;
+  /** The author is a member of the room's channel (the server says so). */
+  member?: MemberLook;
 }
 
 /**
@@ -78,8 +88,12 @@ export function parseBacklog(body: unknown): BacklogLine[] {
     && typeof (m as BacklogLine).timestamp === 'number')
     .map((m) => {
       // A system block is the server's, but still network data: shape-checked.
-      const { system: raw, ...rest } = m;
+      const { system: raw, member: rawMember, ...rest } = m;
       const system = raw === undefined ? null : parseSystemInfo(raw);
-      return { ...rest, name: typeof m.name === 'string' && m.name ? m.name : m.identity, ...(system ? { system } : {}) };
+      const member = rawMember === undefined ? null : parseMemberLook(rawMember);
+      return {
+        ...rest, name: typeof m.name === 'string' && m.name ? m.name : m.identity,
+        ...(system ? { system } : {}), ...(member ? { member } : {}),
+      };
     });
 }

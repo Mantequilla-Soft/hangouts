@@ -17,6 +17,43 @@
 .hh-chat__badge { margin-right: 0.2rem; font-size: 0.85em; }
 .hh-chat__supporter { margin-left: 0.25rem; font-size: 0.8em; cursor: default; }
 
+/* Channel memberships: the member badge with months (in the channel's member
+   colour when it has one), the members-only chat tag and the host's toggle. */
+.hh-chat__member {
+  margin-left: 0.3rem;
+  padding: 0 0.35rem;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-size: 0.68em;
+  font-weight: 700;
+  line-height: 1.5;
+  white-space: nowrap;
+  vertical-align: 0.1em;
+  cursor: default;
+}
+.hh-chat__member[style] {
+  color: var(--hh-tint);
+  color: color-mix(in srgb, var(--hh-tint) 72%, currentColor);
+}
+.hh-chat__members-only {
+  margin-left: auto;
+  font-size: 0.72rem;
+  color: var(--hh-text-muted);
+}
+.hh-chat__members-toggle {
+  margin-left: auto;
+  border: 1px solid var(--hh-border, currentColor);
+  background: transparent;
+  color: var(--hh-text-muted);
+  border-radius: 999px;
+  padding: 0.1rem 0.55rem;
+  font-size: 0.72rem;
+  cursor: pointer;
+}
+.hh-chat__members-toggle.is-on { color: var(--hh-accent); border-color: var(--hh-accent); }
+.hh-chat__members-toggle:disabled { opacity: 0.6; cursor: default; }
+.hh-poll__members { font-size: 0.68rem; color: var(--hh-text-muted); }
+
 /* Avatar frames: flat rings drawn with box-shadow (no gradient, even for the rainbow). */
 .hh-frame { border-radius: 50%; }
 .hh-frame--gold { box-shadow: 0 0 0 2px #f5b400; }
@@ -207,3 +244,6 @@
 .hh-buytime__note--error { color: var(--hh-danger); opacity: 1; }
 .hh-studio__buytime { white-space: nowrap; }
 .hh-studio__timecap-card .hh-buytime { flex-shrink: 0; }
+
+/* Channel memberships: the member discount line in a points shop dialog. */
+.hh-shop__member-discount { margin: 0.4rem 0 0; font-size: 0.8rem; color: var(--hh-accent); }

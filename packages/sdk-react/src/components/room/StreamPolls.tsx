@@ -1,8 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useContext, useEffect, useState } from 'react';
+import { HangoutsContext } from '../../context/HangoutsContext.js';
 import { usePolls, type CreatePollInput } from '../../hooks/usePolls.js';
 import { clockLabel, fillLabel, liveLabels, type LiveLabels } from '../../lib/liveLabels.js';
 import { RESULT_OPEN_MS, endedAt, isFinished, leaders, optionShare, payoutFor, resultSummary, type PollStake, type PollView } from '../../lib/polls.js';
 import { useStreamContext } from './StandaloneWatch.js';
+import { useChannelMembership } from '../../hooks/useChannelMembership.js';
 
 /** A clock that ticks while `on`, for the time left. */
 function useNow(on: boolean, everyMs = 1000): number {
@@ -24,6 +26,8 @@ export interface PollCardViewProps {
   balance?: number | null;
   /** Signed in: may vote or stake. */
   canVote: boolean;
+  /** A members-only poll and the viewer is no member: results only, and why. */
+  memberLocked?: boolean;
   /** The host's own copy in the studio: results only, no sign-in hint. */
   hostView?: boolean;
   busy?: boolean;
@@ -37,10 +41,12 @@ export interface PollCardViewProps {
 
 /** The poll or prediction card (no state of its own beyond the stake box). */
 export function PollCardView({
-  poll, now, labels, myVote = null, myStake = null, balance = null, canVote, hostView = false, busy = false, error = null,
+  poll, now, labels, myVote = null, myStake = null, balance = null, canVote: signedIn, memberLocked = false, hostView = false, busy = false, error = null,
   onVote, onStake, onDismiss, onCollapse,
 }: PollCardViewProps) {
   const L = liveLabels(labels);
+  const locked = !!poll.membersOnly && memberLocked;
+  const canVote = signedIn && !locked;
   const [amount, setAmount] = useState('');
   const finished = isFinished(poll);
   const open = poll.status === 'open' && poll.endsAt > now;
@@ -65,6 +71,7 @@ export function PollCardView({
     <section className={`hh-poll hh-poll--${poll.kind}${finished ? ' hh-poll--done' : ''}`} aria-label={poll.question}>
       <header className="hh-poll__head">
         <span className="hh-poll__badge">{prediction ? L.predictionBadge : L.pollBadge}</span>
+        {poll.membersOnly && <span className="hh-poll__members">🔒 {L.membersOnlyPoll}</span>}
         <span className="hh-poll__status num" role="timer">{status}</span>
         {onDismiss && finished && (
           <button type="button" className="hh-poll__close" onClick={onDismiss} aria-label={L.close} title={L.close}>✕</button>
@@ -137,7 +144,8 @@ export function PollCardView({
           </span>
         )}
         {!myStake && myVote !== null && <span>{L.youVoted}</span>}
-        {!canVote && !hostView && open && <span>{L.signInToVote}</span>}
+        {locked && signedIn && !hostView && open && <span>{L.membersOnlyVote}</span>}
+        {!signedIn && !hostView && open && <span>{L.signInToVote}</span>}
       </footer>
       {error && <p className="hh-poll__error" role="alert">{L.voteFailed}</p>}
     </section>
@@ -217,6 +225,8 @@ export function StreamPollCard({ roomName, labels, className, polls: given, show
   const own = usePolls(given ? '' : room);
   const polls = given ?? own;
   const now = useNow(!!polls.poll && polls.poll.status === 'open');
+  const { membership } = useChannelMembership(polls.poll?.membersOnly ? polls.poll.host : null);
+  const memberLocked = !!polls.poll?.membersOnly && !membership?.you?.member && !membership?.you?.owner;
   if (!room || !polls.poll) return null;
   if (!showFinished && isFinished(polls.poll)) return null;
   return (
@@ -229,6 +239,7 @@ export function StreamPollCard({ roomName, labels, className, polls: given, show
         myStake={polls.myStake}
         balance={polls.balance}
         canVote={polls.isAuthenticated}
+        memberLocked={memberLocked}
         busy={polls.busy}
         error={polls.error}
         onVote={(o) => { void polls.vote(o); }}
@@ -251,8 +262,13 @@ function fmtDuration(sec: number): string {
  * outcomes, a staking window), watch the results come in, end it early, and
  * resolve or cancel a prediction. English, like the rest of the studio.
  */
-export function PollHostPanel({ roomName }: { roomName: string }) {
+export function PollHostPanel({ roomName, host }: { roomName: string; /** The channel: offers members-only polls when it has that perk. */ host?: string | null }) {
   const polls = usePolls(roomName);
+  // The studio is the host's own: their channel unless told otherwise.
+  const me = useContext(HangoutsContext)?.username ?? null;
+  const { membership } = useChannelMembership(host ?? me);
+  const memberPolls = !!membership?.enabled && !!membership.perks?.polls;
+  const [membersOnly, setMembersOnly] = useState(false);
   const [kind, setKind] = useState<'poll' | 'prediction'>('poll');
   const [question, setQuestion] = useState('');
   const [options, setOptions] = useState<string[]>(['', '']);
@@ -270,7 +286,9 @@ export function PollHostPanel({ roomName }: { roomName: string }) {
   const canStart = !!question.trim() && filled.length >= 2 && new Set(filled.map((o) => o.toLowerCase())).size === filled.length && !polls.busy;
 
   const start = async () => {
-    const input: CreatePollInput = { kind, question: question.trim(), options: filled, durationSec: duration };
+    const input: CreatePollInput = {
+      kind, question: question.trim(), options: filled, durationSec: duration, ...(memberPolls && membersOnly ? { membersOnly: true } : {}),
+    };
     if (await polls.create(input)) { setQuestion(''); setOptions(['', '']); }
   };
 
@@ -332,6 +350,12 @@ export function PollHostPanel({ roomName }: { roomName: string }) {
               <button key={d} type="button" role="radio" aria-checked={duration === d} className={`hh-pollhost__chip${duration === d ? ' is-on' : ''}`} onClick={() => setDuration(d)}>{fmtDuration(d)}</button>
             ))}
           </div>
+          {memberPolls && (
+            <label className="hh-pollhost__members">
+              <input type="checkbox" checked={membersOnly} onChange={(e) => setMembersOnly(e.target.checked)} />
+              {' '}🔒 Members only <em>Only your channel members can take part</em>
+            </label>
+          )}
           <button type="submit" className="hh-btn hh-btn--primary" disabled={!canStart}>
             {kind === 'poll' ? 'Start poll' : 'Start prediction'}
           </button>

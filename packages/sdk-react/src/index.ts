@@ -113,6 +113,13 @@ export {
 export { DEFAULT_SHOP_LABELS, shopLabels, type ShopLabels } from './lib/shopLabels.js';
 // The spend helper behind points boosts and the shop (428 sign, 202 pending).
 export { spendPoints, walletSigner, type PointsSpendOutcome } from './lib/pointsSpend.js';
+// Channel memberships: member looks in chat, members-only chat and polls,
+// joining or buying a paid playlist or post with points.
+export {
+  memberBadgeText, memberPrice, membersOnlyChatOf, nameColor, parseChannelMembership, parseMemberLook, payWithPoints, visibleInChat,
+  type ChannelMembership, type MemberLook, type MemberPayment, type MembershipPerks,
+} from './lib/memberships.js';
+export { fetchChannelMembership, primeChannelMembership, useChannelMembership } from './hooks/useChannelMembership.js';
 
 // Components — Room
 export { HangoutsRoom, type HangoutsRoomProps } from './components/room/HangoutsRoom.js';

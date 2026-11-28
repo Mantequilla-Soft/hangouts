@@ -14,6 +14,8 @@ export interface ShopLabels {
   /** {points} */
   balance: string;
   /** {points} */
+  /** {pct}: a member of the channel pays less (channel memberships). */
+  memberDiscount: string;
   pointsPrice: string;
   itemHighlight: string;
   itemHighlightHint: string;
@@ -134,6 +136,7 @@ export const DEFAULT_SHOP_LABELS: ShopLabels = {
   menuTitle: 'Spend your points',
   balance: 'You have {points} points',
   pointsPrice: '{points} points',
+  memberDiscount: 'Members get {pct}% off',
   itemHighlight: 'Highlight a message',
   itemHighlightHint: 'Your message stands out and stays pinned on top of the chat for a minute.',
   itemReadAloud: 'Read-aloud message',

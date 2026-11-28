@@ -260,6 +260,21 @@ Viewers spend 3Speak Points on the stream (server routes: `docs/api-routes.md`, 
 
 Text is translatable: the chat lines through `liveLabels` (`LiveLabels`), everything else through `labels` / `shopLabels` (`ShopLabels`, see `DEFAULT_SHOP_LABELS`) on the components above, `StandaloneStudio`, `StudioLivePanel`, `BoostSettingsPanel` and `StandaloneViewer`.
 
+## Channel memberships in the live room
+
+Members of a stream's channel (its host) get perks there (server: `docs/api-routes.md`, "Channel memberships"; off on a server without `MEMBERSHIPS_API_URL`).
+
+| Piece | What it does |
+|---|---|
+| `ChatPanel` | A member's line (`ChatMessage.member: { color, badgeName, months }`, from the server's backlog or its `chat-member` packet, never from the sender) shows a badge with their months, in the channel's member colour, which also wins over a bought name colour. Members-only chat (room metadata `membersOnlyChat`): non-members read only, with `membersOnlyChat` in place of the composer, and lines the server did not vouch for stay hidden. The host gets a toggle in the chat header when the channel has the perk. Member emotes: members use the channel's sticker set without buying it. The new-member line is `system.kind: 'member'`. |
+| `PollCardView`, `StreamPollCard`, `PollHostPanel` | A members-only poll is tagged; a non-member sees `membersOnlyVote` instead of the buttons. The host's panel offers "Members only" when the channel has the polls perk. |
+| `PointsShopDialog` | Shows a member's discount; the server sets the price. Member emote sets count as owned. |
+| `useChannelMembership(owner)`, `fetchChannelMembership` | `GET /channels/:owner/membership`: settings, perks, offers and, signed in, `you: { member, look, discountPct }`. Cached a minute. |
+| `payWithPoints({ apiBaseUrl, token, payment, sign? })` | Join (`kind: 'join', channel, offerId, interval`), buy a paid playlist (`'playlist', channel, playlistId`) or one post (`'post', author, permlink`) with 3SP. Without the server's posting authority the wallet signs twice (approve, then pay); `spendPoints` follows the server's `txField`. `code: 'token_required'` while the token is off. |
+| `memberBadgeText`, `nameColor`, `visibleInChat`, `membersOnlyChatOf`, `memberPrice` | The pure rules behind the above. |
+
+New `LiveLabels`: `memberBadgeDefault`, `memberMonths`, `memberTitle`, `memberLine`, `membersOnlyChat`, `membersOnlyChatOn`, `membersOnlyPoll`, `membersOnlyVote`. New `ShopLabels`: `memberDiscount`.
+
 ## License
 
 MIT

@@ -1,5 +1,6 @@
 import type { HandRaiseEvent } from '@snapie/hangouts-core';
 import { parseSystemInfo, type BacklogLine } from './chatBacklog.js';
+import { parseMemberLook, type MemberLook } from './memberships.js';
 import { decodeCaption, type CaptionMessage } from './liveCaptions.js';
 import {
   parseBounty, parseRedemption, parseSuggestion,
@@ -106,7 +107,9 @@ export const CHAT_LIVE_MAX = 2000;
 export type ChatPacket =
   | { kind: 'line'; line: BacklogLine }
   | { kind: 'delete'; id: string }
-  | { kind: 'purge'; identity: string };
+  | { kind: 'purge'; identity: string }
+  /** The server: this line's author is a member of the room's channel. */
+  | { kind: 'member'; id: string; identity: string; member: MemberLook };
 
 /** Same window the server's backlog clamps to: a minute back, five seconds ahead. */
 function clampTime(ts: number, now: number): number {
@@ -118,7 +121,8 @@ function clampTime(ts: number, now: number): number {
  * counts, and the line's identity and name are the LiveKit sender's (a payload
  * `identity`, `name`, `isHost` or anything else is ignored). From the server:
  * a moderator's delete, a ban's purge, a system line (a raid arriving, or a
- * points shop line: a highlight, a reward redeemed, a bounty put up or done).
+ * points shop line: a highlight, a reward redeemed, a bounty put up or done),
+ * and a `chat-member` note: that line's author is a member of the channel.
  */
 export function readChatPacket(payload: Uint8Array, from: DataSender, now = Date.now()): ChatPacket | null {
   const p = decodeData(payload);
@@ -127,6 +131,10 @@ export function readChatPacket(payload: Uint8Array, from: DataSender, now = Date
   if (isServerSent(from)) {
     if (p.type === 'chat-delete' && typeof p.id === 'string' && p.id) return { kind: 'delete', id: p.id };
     if (p.type === 'chat-purge' && typeof p.identity === 'string' && p.identity) return { kind: 'purge', identity: p.identity };
+    if (p.type === 'chat-member' && typeof p.id === 'string' && p.id && typeof p.identity === 'string' && p.identity) {
+      const member = parseMemberLook(p.member);
+      return member ? { kind: 'member', id: p.id, identity: p.identity, member } : null;
+    }
     // A raid arriving, or a points shop line (highlight, reward, bounty, bountydone).
     const system = p.type === 'system' ? parseSystemInfo(p.system) : null;
     if (system && typeof p.id === 'string' && p.id) {

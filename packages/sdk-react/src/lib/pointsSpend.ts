@@ -10,7 +10,8 @@ import type { HiveOperation, ResolvedProConfig, SignResult } from './vscContract
  *   428 { code: 'sign', op }   the server may not sign for this account: the
  *                              user's wallet signs `op` (a posting-key
  *                              custom_json) and the same request goes again
- *                              with `burnTx`.
+ *                              with `burnTx` (or the field `txField` names:
+ *                              a membership is an approve, then a pay).
  *   202 { pending, spendId }   the burn is not confirmed yet: poll
  *                              GET /points/spends/:id until it is.
  *
@@ -57,18 +58,24 @@ export async function spendPoints(opts: SpendOptions): Promise<PointsSpendOutcom
     headers: { 'Content-Type': 'application/json', ...opts.headers() },
     body: JSON.stringify(body),
   });
-  let res = await post(opts.body);
+  let body = opts.body;
+  let res = await post(body);
   let json = await res.json().catch(() => ({})) as Record<string, unknown>;
 
-  if (res.status === 428 && json.code === 'sign' && Array.isArray(json.op)) {
+  // A spend is one signature (`burnTx`). Paying a membership with points is
+  // two (the approve, then the pay): each 428 names the field its txid goes
+  // in (`txField`), and the request goes again with every txid so far.
+  for (let round = 0; round < 3 && res.status === 428 && json.code === 'sign' && Array.isArray(json.op); round += 1) {
     if (!opts.sign) return { ok: false, code: 'sign', message: typeof json.message === 'string' ? json.message : 'Sign in with a wallet to spend points.' };
-    let burnTx: string;
+    let txid: string;
     try {
-      burnTx = await opts.sign([json.op as HiveOperation]);
+      txid = await opts.sign([json.op as HiveOperation]);
     } catch (err) {
       return { ok: false, code: 'sign', message: err instanceof Error ? err.message : 'The wallet did not sign.' };
     }
-    res = await post({ ...opts.body, burnTx });
+    const field = typeof json.txField === 'string' && /^[a-zA-Z]{2,20}$/.test(json.txField) ? json.txField : 'burnTx';
+    body = { ...body, [field]: txid };
+    res = await post(body);
     json = await res.json().catch(() => ({})) as Record<string, unknown>;
   }
 

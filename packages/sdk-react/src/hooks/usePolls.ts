@@ -10,6 +10,8 @@ export interface CreatePollInput {
   question: string;
   options: string[];
   durationSec: number;
+  /** Members of the channel only (the server checks the channel offers it). */
+  membersOnly?: boolean;
 }
 
 /** How long a finished poll's results stay on the viewer's card. */

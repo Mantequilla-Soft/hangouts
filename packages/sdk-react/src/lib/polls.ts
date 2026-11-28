@@ -29,6 +29,8 @@ export interface PollView {
   endedAt?: number;
   offset: number | null;
   winner?: number;
+  /** Only members of the channel may vote or stake (channel memberships). */
+  membersOnly?: boolean;
 }
 
 export interface PollStake { option: number; amount: number }

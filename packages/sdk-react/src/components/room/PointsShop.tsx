@@ -1,5 +1,7 @@
 import { useCallback, useContext, useMemo, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { useChannelMembership } from '../../hooks/useChannelMembership.js';
+import { memberPrice } from '../../lib/memberships.js';
 import { HangoutsContext } from '../../context/HangoutsContext.js';
 import { walletSigner } from '../../lib/pointsSpend.js';
 import { fillLabel } from '../../lib/liveLabels.js';
@@ -140,12 +142,19 @@ export function PointsShopDialog({ roomName, host: hostProp, action, onClose, on
   const reward = offered.find((r) => r.id === rewardId) ?? null;
   const bounties = useBounties(action === 'bounty' ? roomName : '');
   const bountyMin = quote.min ?? quote.price ?? 100;
-  const owned = action === 'stickers' && ownsStickers(myCosmetics, host);
+  // Channel memberships: a member pays the channel's shop discount on its
+  // fixed-price items (the server sets the price; this only shows it), and
+  // has its sticker set when the channel made it a member emote set.
+  const { membership } = useChannelMembership(host || null);
+  const amMember = !!membership?.you?.member;
+  const owned = action === 'stickers' && (ownsStickers(myCosmetics, host) || (amMember && !!membership?.perks?.emotes));
+  const discountPct = action !== 'bounty' && amMember ? (membership?.you?.discountPct ?? 0) : 0;
 
   // What this purchase costs (a reward its own price, a bounty what you pledge).
-  const price = action === 'reward' ? (reward?.cost ?? 0)
+  const fullPrice = action === 'reward' ? (reward?.cost ?? 0)
     : action === 'bounty' ? Math.floor(Number(amount) || 0)
       : quote.price;
+  const price = memberPrice(fullPrice, discountPct);
 
   const buy = useCallback(async () => {
     if (!ctx || !signedIn) { setError(L.errSignIn); return; }
@@ -318,6 +327,7 @@ export function PointsShopDialog({ roomName, host: hostProp, action, onClose, on
         {signedIn && balance !== null && (
           <p className="hh-boost-dialog__rate-hint"><strong>{fillLabel(L.balance, { points: pointsText(balance) })}</strong></p>
         )}
+        {discountPct > 0 && <p className="hh-shop__member-discount">🔒 {fillLabel(L.memberDiscount, { pct: discountPct })}</p>}
         {error && <p className="hh-boost-dialog__error" role="alert">{error}</p>}
       </div>
       <div className="hh-boost-dialog__footer">
