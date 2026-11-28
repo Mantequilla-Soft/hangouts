@@ -41,12 +41,17 @@ const envSchema = z.object({
   BOOST_INGEST_KEY: z.string().default(''),
   BOOST_PLATFORM_ACCOUNT: z.string().default(''),
   BOOST_PLATFORM_ACTIVE_KEY: z.string().default(''),
-  // Channel points log on Hive (custom_json 3speak_points, lib/pointsLedger.ts).
-  // Signed with this account's posting key; without one, the boost wallet's
-  // active key when it is the same account; without either, nothing is logged
-  // (the rows wait in Mongo until a key is set).
-  POINTS_LOG_ACCOUNT: z.string().default('threespeak-pro'),
-  POINTS_LOG_POSTING_KEY: z.string().default(''),
+  // 3Speak Points live on the checker (services/points there): this server
+  // only counts what happens in a live room and talks to it. POINTS_API_URL is
+  // the checker's base URL; POINTS_INTERNAL_SECRET the shared secret of its
+  // /points/internal/* routes (header x-points-internal). Either empty = no
+  // earnings are sent (they wait in the outbox) and spends answer 503.
+  POINTS_API_URL: z.string().default('').refine((v) => v === '' || /^https?:\/\//.test(v), 'must be an http(s) URL or empty'),
+  POINTS_INTERNAL_SECRET: z.string().default(''),
+  // Channel memberships (lib/memberships.ts): the checker that answers
+  // /memberships/* (looks, check, settings, events) for member looks in chat,
+  // members-only chat and polls, and new-member alerts. Empty = off.
+  MEMBERSHIPS_API_URL: z.string().default(''),
   BOOST_PLATFORM_FEE_PERCENT: z.coerce.number().min(0).max(100).default(5),
   BOOST_HIVE_USD_FALLBACK: z.coerce.number().positive().default(0.25),
   BOOST_HIVE_USD_CACHE_MS: z.coerce.number().int().positive().default(120000),

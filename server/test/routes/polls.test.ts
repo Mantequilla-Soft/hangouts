@@ -2,7 +2,11 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import type { FastifyInstance } from 'fastify';
 import { buildApp } from '../../src/app.js';
 import { makeToken } from '../setup.js';
-import { POINTS_START, memoryPointsStore, memoryPollArchive, resetPolls, setPollStores } from '../../src/lib/polls.js';
+import { memoryPollArchive, resetPolls, setPollStores } from '../../src/lib/polls.js';
+import { fakeChecker, type FakeChecker } from '../helpers/fakeChecker.js';
+
+let checker: FakeChecker;
+const balances = new Map<string, number>();
 import { resetPollBroadcasts } from '../../src/routes/polls.js';
 
 const lk = vi.hoisted(() => ({ rooms: new Map<string, { name: string; metadata: string }>() }));
@@ -39,7 +43,18 @@ beforeEach(() => {
   lk.rooms.set(ROOM, { name: ROOM, metadata: JSON.stringify({ host: 'badadib', mode: 'standalone', liveAt: new Date(Date.now() - 90_000).toISOString() }) });
   resetPolls();
   resetPollBroadcasts();
-  setPollStores({ points: memoryPointsStore(), archive: memoryPollArchive() });
+  setPollStores({ archive: memoryPollArchive() });
+  checker?.uninstall();
+  checker = fakeChecker();
+  // The checker's side of the points: stakes taken from a balance of 1,000.
+  balances.clear();
+  const bal = (u: string) => balances.get(u) ?? 1000;
+  checker.on('POST /points/internal/spend', (c) => {
+    if (c.body.amount > bal(c.body.user)) return { status: 400, body: { message: 'You do not have that many points.', code: 'insufficient' } };
+    balances.set(c.body.user, bal(c.body.user) - c.body.amount);
+    return { status: 201, body: { spendId: `sp-${c.body.id}`, balance: bal(c.body.user) } };
+  });
+  checker.on('GET /points/internal/balance', (c) => ({ body: { balance: bal(String(c.query.get('user'))) } }));
 });
 afterEach(() => { vi.useRealTimers(); });
 
@@ -99,13 +114,14 @@ describe('poll routes', () => {
     const { poll } = (await create({ kind: 'prediction', question: 'Win?', options: ['Yes', 'No'], durationSec: 60 })).json();
     const s1 = await app.inject({ method: 'POST', url: `/rooms/${ROOM}/polls/${poll.id}/stake`, headers: auth.fan, payload: { option: 0, amount: 100 } });
     expect(s1.statusCode).toBe(200);
-    expect(s1.json()).toMatchObject({ balance: POINTS_START - 100, myStake: { option: 0, amount: 100 } });
+    expect(s1.json()).toMatchObject({ balance: 900, myStake: { option: 0, amount: 100 } });
     await app.inject({ method: 'POST', url: `/rooms/${ROOM}/polls/${poll.id}/stake`, headers: auth.fan2, payload: { option: 1, amount: 300 } });
-    const tooMuch = await app.inject({ method: 'POST', url: `/rooms/${ROOM}/polls/${poll.id}/stake`, headers: auth.fan2, payload: { option: 1, amount: POINTS_START } });
+    const tooMuch = await app.inject({ method: 'POST', url: `/rooms/${ROOM}/polls/${poll.id}/stake`, headers: auth.fan2, payload: { option: 1, amount: 1000 } });
     expect(tooMuch.statusCode).toBe(400);
+    expect(tooMuch.json()).toMatchObject({ code: 'insufficient' });
 
     const mine = await app.inject({ method: 'GET', url: `/rooms/${ROOM}/polls/active`, headers: auth.fan });
-    expect(mine.json()).toMatchObject({ myStake: { option: 0, amount: 100 }, balance: POINTS_START - 100 });
+    expect(mine.json()).toMatchObject({ myStake: { option: 0, amount: 100 }, balance: 900 });
 
     expect((await app.inject({ method: 'POST', url: `/rooms/${ROOM}/polls/${poll.id}/end`, headers: auth.fan, payload: {} })).statusCode).toBe(403);
     const ended = await app.inject({ method: 'POST', url: `/rooms/${ROOM}/polls/${poll.id}/end`, headers: auth.badadib, payload: {} });
@@ -113,18 +129,8 @@ describe('poll routes', () => {
     const resolved = await app.inject({ method: 'POST', url: `/rooms/${ROOM}/polls/${poll.id}/resolve`, headers: auth.badadib, payload: { winner: 0 } });
     expect(resolved.json().poll).toMatchObject({ status: 'resolved', winner: 0 });
 
-    const bal = await app.inject({ method: 'GET', url: '/points/badadib', headers: auth.fan });
-    expect(bal.json()).toEqual({ channel: 'badadib', balance: POINTS_START + 300 });
-    const lost = await app.inject({ method: 'GET', url: '/points/BadAdib', headers: auth.fan2 });
-    expect(lost.json().balance).toBe(POINTS_START - 300);
-    const own = await app.inject({ method: 'GET', url: '/points', headers: auth.fan });
-    expect(own.json()).toEqual({ balance: POINTS_START + 300 });
-    // The wallet reads anyone's balance without a session, with the earning rules.
-    const pub = await app.inject({ method: 'GET', url: '/users/Fan/points' });
-    expect(pub.json()).toMatchObject({ account: 'fan', balance: POINTS_START + 300, start: POINTS_START, ttlDays: 90, boostMin: 2500 });
-    expect(Date.parse(pub.json().expiresAt)).toBeGreaterThan(Date.now() + 89 * 24 * 60 * 60 * 1000);
-    expect(pub.json().earn).toMatchObject({ watchPerMin: 10, streamPerMin: 100, raid: 500, boostMax: 2000 });
-    expect((await app.inject({ method: 'GET', url: '/users/x/points' })).statusCode).toBe(400);
+    // The checker settles: winners split the pot of the poll's stakes.
+    expect(checker.callsTo('POST /points/internal/settle').map((c) => c.body)).toEqual([{ poll: poll.id, winner: 0 }]);
 
     const list = await app.inject({ method: 'GET', url: `/rooms/${ROOM}/polls` });
     expect(list.json().polls).toHaveLength(1);

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
-// The Mongo side of the live-interaction stores (chat backlog, points, poll
-// archive, raid opt-outs) against a recording fake collection.
+// The Mongo side of the live-interaction stores (chat backlog, the points
+// outbox and waiting live spends, poll archive, raid opt-outs) against a recording fake collection.
 const db = vi.hoisted(() => {
   const calls: Array<{ col: string; op: string; args: unknown[] }> = [];
   const results: Record<string, unknown> = {};
@@ -14,6 +14,8 @@ const db = vi.hoisted(() => {
       deleteOne: rec('deleteOne'),
       updateOne: rec('updateOne'),
       bulkWrite: rec('bulkWrite'),
+      updateMany: rec('updateMany'),
+      countDocuments: vi.fn(async () => 0),
       findOne: rec('findOne'),
       findOneAndUpdate: rec('findOneAndUpdate'),
       find: vi.fn((...args: unknown[]) => {
@@ -39,9 +41,9 @@ vi.mock('../../src/config.js', () => ({
 }));
 
 const { mongoBacklogStore } = await import('../../src/lib/chatBacklog.js');
-const { pointsBalance, POINTS_START, createPoll, resolvePrediction, stake, listRoomPolls, resetPolls } = await import('../../src/lib/polls.js');
+const { cancelPoll, createPoll, listRoomPolls, resetPolls } = await import('../../src/lib/polls.js');
 const { acceptsRaids, setAcceptsRaids } = await import('../../src/lib/raids.js');
-const { spendPoints, pointsDetails } = await import('../../src/lib/points.js');
+const { outboxStore } = await import('../../src/lib/pointsClient.js');
 const { getLiveDb } = await import('../../src/lib/mongoDb.js');
 
 const ops = (col: string, op: string) => db.calls.filter((c) => c.col === col && c.op === op);
@@ -81,41 +83,28 @@ describe('chat-backlog collection', () => {
   });
 });
 
-describe('points and stream-polls collections', () => {
-  it('reads a balance, defaulting to the start amount; no TTL (an expiry is logged)', async () => {
-    expect(await pointsBalance('fan')).toBe(POINTS_START);
-    db.results['points.findOne'] = { balance: 777 };
-    expect(await pointsBalance('fan')).toBe(777);
-    db.results['points.findOne'] = { balance: 5, expiresAt: new Date('2027-02-16T00:00:00Z') };
-    expect(await pointsDetails('fan')).toEqual({ balance: 5, expiresAt: new Date('2027-02-16T00:00:00Z') });
-    db.results['points.findOne'] = null;
-    expect(await pointsDetails('fan')).toEqual({ balance: POINTS_START, expiresAt: null });
-    expect(ops('points', 'createIndex').map((c) => c.args)).toContainEqual([{ expiresAt: 1 }]);
-    expect(ops('points', 'createIndex').map((c) => c.args)).not.toContainEqual([{ expiresAt: 1 }, { expireAfterSeconds: 0 }]);
+describe('points-earn-outbox and stream-polls collections', () => {
+  it('keeps earn rows once per id until the checker has them, dropped after a week at the latest', async () => {
+    const row = { id: 'watch:a:fan', user: 'fan', kind: 'watch', amount: 50, units: 5, at: 1 };
+    await outboxStore().add([row]);
+    const [bulk] = ops('points-earn-outbox', 'bulkWrite');
+    const [w] = bulk.args[0] as Array<{ updateOne: { filter: unknown; update: { $setOnInsert: Record<string, unknown> }; upsert: boolean } }>;
+    expect(w.updateOne.filter).toEqual({ id: 'watch:a:fan' });
+    expect(w.updateOne.upsert).toBe(true);
+    expect(w.updateOne.update.$setOnInsert).toMatchObject({ ...row, tries: 0, nextAt: 0 });
+    const idx = ops('points-earn-outbox', 'createIndex').map((c) => c.args);
+    expect(idx).toContainEqual([{ id: 1 }, { unique: true }]);
+    expect(idx).toContainEqual([{ createdAt: 1 }, { expireAfterSeconds: 7 * 24 * 60 * 60 }]);
+    await outboxStore().remove(['watch:a:fan']);
+    expect(ops('points-earn-outbox', 'deleteMany')[0].args[0]).toEqual({ id: { $in: ['watch:a:fan'] } });
+    await outboxStore().later(['x'], 99);
+    expect(ops('points-earn-outbox', 'updateMany')[0].args).toEqual([{ id: { $in: ['x'] } }, { $inc: { tries: 1 }, $set: { nextAt: 99 } }]);
   });
 
-  it('spends only what the balance covers, in one atomic step', async () => {
-    db.results['points.findOneAndUpdate'] = { balance: 3000 };
-    expect(await spendPoints('fan', 2500)).toBe(500);
-    db.results['points.findOneAndUpdate'] = { balance: 2000 };
-    expect(await spendPoints('fan', 2500)).toBeNull();
-    db.results['points.findOneAndUpdate'] = null; // no row yet: the start amount
-    expect(await spendPoints('fan', 2500)).toBeNull();
-    const [first] = ops('points', 'findOneAndUpdate');
-    expect(first.args[0]).toEqual({ user: 'fan' });
-    expect(first.args[2]).toMatchObject({ upsert: true, returnDocument: 'before' });
-  });
-
-  it('applies a resolution as one bulk write and archives the result', async () => {
+  it('archives a finished prediction', async () => {
     resetPolls();
     const p = createPoll('room-m', 'badadib', { kind: 'prediction', question: 'Win?', options: ['Yes', 'No'], durationSec: 60 }, null);
-    await stake('room-m', p.id, 'fan', 0, 10);
-    await stake('room-m', p.id, 'fan2', 1, 30);
-    await resolvePrediction('room-m', p.id, 0);
-    const [bulk] = ops('points', 'bulkWrite');
-    const writes = bulk.args[0] as Array<{ updateOne: { filter: unknown; upsert: boolean } }>;
-    expect(writes.map((w) => w.updateOne.filter)).toEqual([{ user: 'fan' }, { user: 'fan2' }]);
-    expect(writes.every((w) => w.updateOne.upsert)).toBe(true);
+    await cancelPoll('room-m', p.id);
     const [save] = ops('stream-polls', 'updateOne');
     expect(save.args[0]).toEqual({ id: p.id });
     db.results['stream-polls.find'] = [{ id: p.id }];

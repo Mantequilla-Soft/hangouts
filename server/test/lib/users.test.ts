@@ -6,6 +6,7 @@ const mongo = vi.hoisted(() => ({
   connects: 0,
   findOne: vi.fn(),
   updateOne: vi.fn(),
+  insertOne: vi.fn(),
   find: vi.fn(),
   config: { MONGODB_URI: 'mongodb://test' } as { MONGODB_URI: string },
 }));
@@ -19,7 +20,7 @@ vi.mock('mongodb', () => ({
     }
     db() {
       return {
-        collection: () => ({ findOne: mongo.findOne, updateOne: mongo.updateOne, find: mongo.find }),
+        collection: () => ({ findOne: mongo.findOne, updateOne: mongo.updateOne, insertOne: mongo.insertOne, find: mongo.find }),
       };
     }
   },
@@ -54,6 +55,7 @@ beforeEach(() => {
   mongo.config.MONGODB_URI = 'mongodb://test';
   mongo.findOne.mockReset();
   mongo.updateOne.mockReset();
+  mongo.insertOne.mockReset();
   mongo.find.mockReset();
   vi.spyOn(console, 'error').mockImplementation(() => {});
   vi.spyOn(console, 'log').mockImplementation(() => {});

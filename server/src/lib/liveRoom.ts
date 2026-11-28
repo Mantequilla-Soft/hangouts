@@ -17,6 +17,9 @@ export type LiveRoomMeta = Partial<RoomMetadata> & {
   liveAt?: string;
   mods?: string[];
   host?: string;
+  /** Channel memberships: only the channel's members (and the host and its
+   *  moderators) may chat while true (PUT /rooms/:name/members-only). */
+  membersOnlyChat?: boolean;
 };
 
 /** The room's metadata, or null when LiveKit has no such room. */

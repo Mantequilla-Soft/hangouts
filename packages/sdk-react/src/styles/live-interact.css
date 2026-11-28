@@ -247,3 +247,7 @@
   .hh-raid { flex-wrap: wrap; }
   .hh-raid__actions { width: 100%; justify-content: flex-end; }
 }
+
+/* Channel memberships: the host's "Members only" switch for a poll. */
+.hh-pollhost__members { display: flex; align-items: center; gap: 0.35rem; font-size: 0.85rem; }
+.hh-pollhost__members em { color: var(--hh-text-muted); font-style: normal; font-size: 0.78rem; }

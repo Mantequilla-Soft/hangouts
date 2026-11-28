@@ -8,24 +8,37 @@ import {
 import { isHostOrMod, livekitParticipant, readRoomMeta, sendRoomData, sessionUser } from '../lib/liveRoom.js';
 import { noteChat } from '../lib/streamHighlights.js';
 import { earnForChat } from '../lib/points.js';
+import { membershipsEnabled, memberLook, type MemberLook } from '../lib/memberships.js';
+import type { LiveRoomMeta } from '../lib/liveRoom.js';
 
 /** Rooms seen to exist recently, so a busy chat is not one LiveKit lookup per line. */
 const KNOWN_TTL_MS = 15_000;
-const knownRooms = new Map<string, number>();
+const knownRooms = new Map<string, { at: number; meta: LiveRoomMeta }>();
 
-async function roomExists(name: string): Promise<boolean> {
-  const at = knownRooms.get(name);
-  if (at && Date.now() - at < KNOWN_TTL_MS) return true;
+/** The room's metadata (cached a few seconds), or null when it does not exist. */
+async function knownRoomMeta(name: string): Promise<LiveRoomMeta | null> {
+  const hit = knownRooms.get(name);
+  if (hit && Date.now() - hit.at < KNOWN_TTL_MS) return hit.meta;
   const meta = await readRoomMeta(name);
-  if (!meta) { knownRooms.delete(name); return false; }
+  if (!meta) { knownRooms.delete(name); return null; }
   if (knownRooms.size > 2000) knownRooms.clear();
-  knownRooms.set(name, Date.now());
-  return true;
+  knownRooms.set(name, { at: Date.now(), meta });
+  return meta;
+}
+
+/** Drop a room's cached metadata (its host just changed a chat setting). */
+export function forgetKnownRoom(name: string): void {
+  knownRooms.delete(name);
 }
 
 /** Test helper. */
 export function resetKnownRooms(): void {
   knownRooms.clear();
+}
+
+/** The host (or the host's second device) or one of the room's moderators. */
+function hostOrModIdentity(meta: LiveRoomMeta, identity: string): boolean {
+  return isHostOrMod(meta, identity.replace(/~watch$/, ''));
 }
 
 /**
@@ -117,18 +130,38 @@ export const chatRoutes: FastifyPluginAsync = async (fastify) => {
       if (isGuestBanned(name, request.ip)) return reply.forbidden('You have been removed from this room');
     }
 
-    if (!(await roomExists(name))) return reply.notFound('Room not found');
+    const meta = await knownRoomMeta(name);
+    if (!meta) return reply.notFound('Room not found');
+
+    // Channel memberships: a member of the room's channel (its host) chats
+    // with the member look; in members-only mode nobody else may post (the
+    // host and the moderators always may).
+    const channel = typeof meta.host === 'string' ? meta.host.toLowerCase() : '';
+    let member: MemberLook | null = null;
+    if (account && channel && membershipsEnabled() && !hostOrModIdentity(meta, identity)) {
+      member = await memberLook(channel, account).catch(() => null);
+    }
+    if (meta.membersOnlyChat === true && !hostOrModIdentity(meta, identity) && !member) {
+      return reply.code(403).send({ message: 'Only members of this channel can chat right now.', code: 'members_only' });
+    }
 
     const timestamp = clampTimestamp(body.timestamp);
+    // The same id the clients give the line (useChat), so the backlog and
+    // the live copy of one message dedupe into one.
+    const lineId = `${identity}-${typeof body.timestamp === 'number' ? Math.round(body.timestamp) : timestamp}`;
     const added = addBacklogMessage(name, {
-      // The same id the clients give the line (useChat), so the backlog and
-      // the live copy of one message dedupe into one.
-      id: `${identity}-${typeof body.timestamp === 'number' ? Math.round(body.timestamp) : timestamp}`,
+      id: lineId,
       identity,
       name: lineName,
       text,
       timestamp,
+      ...(member ? { member } : {}),
     });
+    // The live copy came peer to peer, where a sender can claim anything: the
+    // member look reaches the room from the server (a `chat-member` packet the
+    // SDK trusts only from here), and in members-only mode it is also what
+    // lets a member's line show for everyone else.
+    if (added && member) void sendRoomData(name, 'chat', { type: 'chat-member', id: lineId, identity, member });
     // Highlight moments (H13): a new line counts for its verified sender (the
     // host's second device is the same person). Map lookup + Set add, no I/O.
     if (added) noteChat(name, `u:${identity.replace(/~watch$/, '')}`);

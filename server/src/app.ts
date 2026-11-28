@@ -21,6 +21,9 @@ import { dvrRewindRoutes } from './routes/dvrRewind.js';
 import { podcastRoutes } from './routes/podcast.js';
 import { chatRoutes } from './routes/chat.js';
 import { pollRoutes } from './routes/polls.js';
+import { pointsProxyRoutes } from './routes/pointsProxy.js';
+import { liveShopRoutes } from './routes/liveShop.js';
+import { membershipRoutes } from './routes/memberships.js';
 import { raidRoutes } from './routes/raids.js';
 import { battleRoutes } from './routes/battles.js';
 import { captionRoutes } from './routes/captions.js';
@@ -71,6 +74,10 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
   // Live interaction: chat backlog, polls and predictions, raids.
   await server.register(chatRoutes);
   await server.register(pollRoutes);
+  // 3Speak Points are the checker's: proxies for the SDK, and the live shop's room side.
+  await server.register(pointsProxyRoutes);
+  await server.register(liveShopRoutes);
+  await server.register(membershipRoutes);
   await server.register(raidRoutes);
   await server.register(battleRoutes);
   await server.register(captionRoutes);

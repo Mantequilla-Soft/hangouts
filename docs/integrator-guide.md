@@ -205,7 +205,8 @@ never write it directly. Every participant can read all of it.
 | `willPublishVod`, `portrait` | boolean | A VOD is coming; the broadcast is 9:16. |
 | `collabGuest` | string | The one on-air guest of a stream. |
 | `mods` | string[] | Moderators. |
-| `boost` | `{ enabled, minBoostUsd, creatorPayoutAccount, goal, tiers, alerts, presets }` | Host's boost settings. |
+| `boost` | `{ enabled, minBoostUsd, creatorPayoutAccount, goal, tiers, alerts, presets }` | Host's boost settings. `alerts.readAloud: false` turns points shop read-aloud messages off. |
+| `pinnedChat` | `{ id, from, text, until }` | A highlighted chat message (points shop), pinned on top until `until` (ms). Clients hide it on time; the field stays. |
 | `boostStats` | `{ count, totalHbd, goalHbd, supporters[], goalReachedAt, goalReachedFor }` | Tally, written only by the boost listener. |
 | `battle` | Battle object | The running battle, the same object in both rooms. |
 | `captions` | `{ lang }` | Captions are on (viewers show the CC button). |
@@ -227,10 +228,13 @@ All messages are UTF-8 JSON, sent reliable unless noted. In React use
 | Topic | Sent by | Trust | Message |
 |---|---|---|---|
 | `chat` | any participant (`useChat`) | participant | `{ type: 'chat', text, timestamp }` (older clients also send `identity`, `name`: ignored). Line id = `${sender identity}-${timestamp}`. |
-| `chat` | server | server | `{ type: 'chat-delete', id }` (mod delete), `{ type: 'chat-purge', identity }` (guest ban), `{ type: 'system', id, identity, name, text, timestamp, system: { kind: 'raid', from, viewers } }` (raid arrives). |
+| `chat` | server | server | `{ type: 'chat-delete', id }` (mod delete), `{ type: 'chat-purge', identity }` (guest ban), `{ type: 'system', id, identity, name, text, timestamp, system: { kind, from, ... } }`: `raid` (`viewers`, a raid arrives) and the points shop's `highlight` (`until`; `text` is the viewer's message), `reward` (`title`), `bounty` and `bountydone` (`title`, `points`). |
 | `hand-raise` | any participant | participant | `{ type: 'hand_raise', raised, identity, timestamp }`. `identity` other than the sender only for the host lowering someone's hand. |
 | `boost` | server (boost listener) | server | `{ type: 'boost', id, room, sender, displayName?, message, amount, asset: 'HIVE'\|'HBD', usdAmount, feeAmount, payoutAmount, recipient, txId, blockNum, timestamp, belowMinimum? }` |
-| `poll` | server, about 1/s per room at most | server | `{ type: 'poll', poll: PollView }` |
+| `boost` | server (points shop) | server | `{ type: 'readaloud', id, room, sender, message, timestamp }`: read aloud in the studio (`useReadAloud`). |
+| `poll` | server, about 1/s per room at most | server | `{ type: 'poll', poll: PollView }`; points shop: `{ type: 'poll-suggestion', suggestion: { id, from, question, options, at } }`, `{ type: 'poll-suggestion-done', id, status }` |
+| `rewards` | server (points shop) | server | `{ type: 'reward-redeemed', redemption: { id, from, rewardId, title, cost, input?, at } }`, `{ type: 'reward-done', id, status }` |
+| `bounty` | server (points shop) | server | `{ type: 'bounty', bounty: { id, text, total, backers, createdBy, status, ... } }` (put up, backed, done or declined) |
 | `raid` | server | server | `{ type: 'raid-start'\|'raid-go'\|'raid-cancel', raid: { id, from, target: { roomName, host, title }, viewers, endsAt, endsInMs } }` |
 | `game` | server | server | `game:started`, `game:state`, `game:broadcast`, `game:feedback`, `game:ended` (each with `serverTime`). Moves go over HTTP. |
 | `captions` | host studio | host | `{ t: 'cap', id, text, final, lang }`. Partials lossy (at most every 400 ms), finals reliable. |
@@ -283,7 +287,8 @@ useDataChannel('boost', (msg) => {
 Each `read*Packet(payload, from, ...)` returns the checked message or null
 (`readChatPacket`, `readBoostPacket`, `readPollPacket`, `readRaidPacket`,
 `readGamePacket`, `readCaptionPacket(…, host)`, `readViewStatePacket(…, host)`,
-`readVolumePacket(…, host)`, `readHandRaisePacket(…, host)`, `readDrawPacket(…, drawer)`);
+`readVolumePacket(…, host)`, `readHandRaisePacket(…, host)`, `readDrawPacket(…, drawer)`, and for the
+points shop `readReadAloudPacket`, `readPollSuggestionPacket`, `readRewardsPacket`, `readBountyPacket`);
 `DATA_TOPIC_TRUST` lists the class of each topic. Without React: in
 `room.on(RoomEvent.DataReceived, (payload, participant, kind, topic) => …)`, treat
 `participant === undefined` as the server and `participant.identity` as the only
@@ -297,7 +302,7 @@ recording template you build (OBS overlay, egress) needs the same checks: the de
 | Package | Version | Use |
 |---|---|---|
 | `@snapie/hangouts-core` | 0.16.0 | No dependencies. `HangoutsApiClient`, `HangoutsApiError`, login helpers, types, track names. Use it without React or on a server. |
-| `@snapie/hangouts-react` | 0.27.3 | Peer deps: `react` 18 or 19, `livekit-client` 2, `@livekit/components-react` 2. Re-exports most of core. |
+| `@snapie/hangouts-react` | 0.29.0 | Peer deps: `react` 18 or 19, `livekit-client` 2, `@livekit/components-react` 2. Re-exports most of core. |
 
 Styles: `import '@snapie/hangouts-react/src/styles/hangouts.css'` (one file, it
 imports the rest). Classes use the `hh-` prefix, colours the `--hh-*` variables.
@@ -337,6 +342,7 @@ Track names (`tracks.ts`): `studio-program` (the composited video), `studio-mix`
 | `StandaloneObsOverlay` | none | `serverUrl`, `token` (an `obs-` token), `hostIdentity`. A transparent browser source for OBS. |
 | `PodcastRecordControls` | inside a conference room | `roomName`, `onAudioHandoff(file)`. Shown by `RoomControls` for the host. |
 | Boosts | | `SendBoostDialog`, `BoostOverlay`, `BoostAlerts`, `BoostHistoryPanel`, `BoostSettingsPanel`, `BoostTopSupporters`. |
+| Points shop | inside the room (the host panels also work without one) | Viewers: `PointsShopActions` ("Use points" menu) and the single dialogs (`HighlightMessageDialog`, `ReadAloudDialog`, `SuggestPollDialog`, `RedeemRewardDialog`, `BountyDialog`, `UnlockStickersDialog`). Host: `PollSuggestionsPanel`, `ChannelRewardsPanel`, `BountiesPanel` (in `StudioLivePanel`), `ReadAloudAlerts`, `BuyStreamTimeButton`. Text: `ShopLabels`. Looks: `COSMETIC_LOOKS`. |
 | Pro | | `ProPlans`, `ProUpsellDialog`, `SubscriberTicker`. |
 | Conference parts | inside `LiveKitRoom` | `SpeakerStage`, `AudienceSection`, `RoomControls`, `ParticipantTile`, `HostControlsPanel`, `RoomHeader`, `GamePanel`. |
 
@@ -634,6 +640,8 @@ value). Required ones have no default.
 | `HLS_VIDEO_BITRATE` | `2000` kbps | HLS rendition bitrate. |
 | `CAPTIONS_ENABLED` | `false` | Live caption slots. |
 | `CAPTIONS_MAX_STREAMS`, `CAPTIONS_SLOT_TTL_SEC` | `3`, `90` | Caption slots at once; slot lifetime without renewal. |
+| `POINTS_API_URL`, `POINTS_INTERNAL_SECRET` | | 3Speak Points are the checker's: its base URL and the shared secret (header `x-points-internal`) for its `/points/internal/*` routes, the proxied points routes, and the checker's calls to `/points-live/*` here. Either empty: earnings wait in `points-earn-outbox`, spends answer 503. |
+| `MEMBERSHIPS_API_URL` | | The checker that answers `/memberships/*` (member looks in chat, members-only chat and polls, new-member alerts). Empty: off. |
 
 Read straight from the environment elsewhere (not in `config.ts`):
 
@@ -641,13 +649,10 @@ Read straight from the environment elsewhere (not in `config.ts`):
 |---|---|---|
 | `MAX_GUESTS_PER_ROOM` | `50` | WebRTC guest cap per room (`routes/rooms.ts`). |
 | `CHAT_BACKLOG_SIZE` | `300` | Lines kept per room (`lib/chatBacklog.ts`). |
-| `POINTS_START` | `1000` | Starting channel points (`lib/points.ts`). |
-| `POINTS_TTL_DAYS` | `90` | A balance untouched this long starts over at `POINTS_START`, logged as an `expire` movement. |
 | `POINTS_BOOST_MIN` | `2500` | The smallest boost paid with points. |
 | `POINTS_EARN_ENABLED` | `true` | `false` stops the once-a-minute watching and streaming points. |
-| `POINTS_BATCH_MIN` | `5` | Earnings are paid out and logged on Hive in batches this often. |
-| `POINTS_LOG_ACCOUNT` | `threespeak-pro` | Signs the custom_json points log. |
-| `POINTS_LOG_POSTING_KEY` | | Its posting key. Without it, the boost wallet's active key when it is the same account; without either, rows wait in Mongo. |
+| `POINTS_BATCH_MIN` | `5` | Minutes of live earnings summed per account and kind before they go to the checker (`lib/points.ts`). |
+| `POINTS_API_TIMEOUT_MS`, `POINTS_SPEND_TIMEOUT_MS`, `POINTS_API_RETRIES` | `10000`, `45000`, `2` | Checker calls (`lib/pointsClient.ts`): the timeout of a call, of a spend (the checker waits up to 30 s for Magi), and the retries of a call that is safe to repeat. |
 | `RAID_COUNTDOWN_SEC`, `RAID_COOLDOWN_MIN` | `10`, `10` | Raid countdown and per-host cooldown (`lib/raids.ts`). |
 
 ## Mongo collections
@@ -663,8 +668,8 @@ All in the database named by `MONGODB_URI`. The server creates its indexes on fi
 | `studio-overlays` | A host's overlay templates. | 400 days after the last save |
 | `chat-backlog` | Recent chat lines per room (batched writes). | 1 day |
 | `stream-polls` | Finished polls and predictions. | 1 year |
-| `points` | Channel points, one balance per Hive account. | none: a balance untouched for `POINTS_TTL_DAYS` is reset by a logged `expire` movement |
-| `points-ledger` | Every points movement (the wallet history), with the Hive tx that logged it. | 400 days |
+| `points-earn-outbox` | Live earnings (watch, chat, stream, raid, battle, boost minutes and the live awards) waiting for the checker; a row goes as soon as the checker answered for it. The points themselves are the checker's. | 7 days |
+| `points-live-waiting` | Points boosts and stakes whose burn waits for Magi, so their room effect still plays after a restart. | 1 day |
 | `raid-settings` | "Accept raids" opt-out per host. | none |
 | `stream-highlights` | Highlight moments per room. | 30 days |
 | `stream-clips` | Kept clips (file on disk). | `CLIP_KEEP_HOURS` |

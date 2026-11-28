@@ -1,4 +1,4 @@
-import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { buildApp } from '../../src/app.js';
 
@@ -105,7 +105,9 @@ describe('GET /boosts/ledger', () => {
 
 describe('POST /rooms/:name/boosts/points', () => {
   let app: FastifyInstance;
-  let store: Awaited<ReturnType<typeof import('../../src/lib/points.js')['memoryPointsStore']>>;
+  // The checker's side: a balance the fake spend takes from, and refunds.
+  let checker: import('../helpers/fakeChecker.js').FakeChecker;
+  let balance = 0;
   const auth: Record<string, { authorization: string }> = {};
   const ROOM = 'alice-room-abc123';
 
@@ -123,11 +125,18 @@ describe('POST /rooms/:name/boosts/points', () => {
       metadata: JSON.stringify({ host: 'alice', boost: { enabled: true, minBoostUsd: 0.5 } }),
     }] as any);
     vi.mocked(roomService.sendData).mockResolvedValue(undefined as any);
-    const points = await import('../../src/lib/points.js');
-    store = points.memoryPointsStore();
-    store.balances.set('fan', 6000);
-    points.setPointsStore(store);
+    const { fakeChecker } = await import('../helpers/fakeChecker.js');
+    checker?.uninstall();
+    checker = fakeChecker();
+    balance = 6000;
+    checker.on('POST /points/internal/spend', (c) => {
+      if (c.body.amount > balance) return { status: 400, body: { message: 'You do not have that many points.', code: 'insufficient' } };
+      balance -= c.body.amount;
+      return { status: 201, body: { spendId: 'sp-b1', balance, status: 'ok' } };
+    });
+    checker.on('POST /points/internal/refund', () => { balance = 6000; return { body: { refunded: true } }; });
   });
+  afterAll(() => { checker?.uninstall(); });
 
   const send = (payload: Record<string, unknown>, who = 'fan') => app.inject({
     method: 'POST', url: `/rooms/${ROOM}/boosts/points`, headers: auth[who], payload,
@@ -138,7 +147,12 @@ describe('POST /rooms/:name/boosts/points', () => {
     expect(res.statusCode).toBe(201);
     expect(res.json()).toMatchObject({ balance: 1000, boost: { asset: 'POINTS', amount: '5000', usdAmount: 0.5, sender: 'fan', recipient: 'alice', message: 'Great stream!' } });
     expect(res.json().boost.belowMinimum).toBeUndefined();
-    expect(store.balances.get('fan')).toBe(1000);
+    expect(balance).toBe(1000);
+    const [spend] = checker.callsTo('POST /points/internal/spend');
+    expect(spend.body).toMatchObject({
+      user: 'fan', amount: 5000, kind: 'boost', ref: ROOM, room: ROOM, purpose: { recipient: 'alice', message: 'Great stream!', minUsd: 0.5 },
+    });
+    expect(checker.callsTo('POST /points/internal/complete')[0].body).toMatchObject({ spendId: 'sp-b1', result: { asset: 'POINTS', amount: '5000' } });
     const { roomService } = await import('../../src/lib/livekit.js');
     const [call] = vi.mocked(roomService.sendData).mock.calls;
     expect(call[3]).toMatchObject({ topic: 'boost' });
@@ -156,14 +170,37 @@ describe('POST /rooms/:name/boosts/points', () => {
     const { roomService } = await import('../../src/lib/livekit.js');
     vi.mocked(roomService.listRooms).mockResolvedValue([{ name: ROOM, metadata: JSON.stringify({ host: 'alice', boost: { enabled: false } }) }] as any);
     expect((await send({ amount: 2500, message: 'hi' })).statusCode).toBe(409);
-    expect(store.balances.get('fan')).toBe(6000);
+    expect(balance).toBe(6000);
+    expect(checker.callsTo('POST /points/internal/spend')).toHaveLength(1);
   });
 
   it('gives the points back when the boost cannot reach the stream', async () => {
     const { roomService } = await import('../../src/lib/livekit.js');
     vi.mocked(roomService.sendData).mockRejectedValue(new Error('down'));
-    expect((await send({ amount: 3000, message: 'hi' })).statusCode).toBe(503);
-    expect(store.balances.get('fan')).toBe(6000);
+    const res = await send({ amount: 3000, message: 'hi' });
+    expect(res.statusCode).toBe(503);
+    expect(res.json().message).toBe('The boost could not reach the stream. Your points are back.');
+    expect(balance).toBe(6000);
+    expect(checker.callsTo('POST /points/internal/refund')[0].body).toEqual({ spendId: 'sp-b1', reason: 'The boost could not reach the stream.' });
+  });
+
+  it('a burn still waiting for Magi: 202, the boost goes out once it is confirmed', async () => {
+    checker.on('POST /points/internal/spend', () => ({ status: 202, body: { pending: true, spendId: 'sp-wait' } }));
+    const { memoryWaitingStore, setWaitingStore, followSpends } = await import('../../src/lib/liveSpend.js');
+    setWaitingStore(memoryWaitingStore());
+    const res = await send({ amount: 3000, message: 'later' });
+    expect(res.statusCode).toBe(202);
+    expect(res.json()).toMatchObject({ pending: true, spendId: 'sp-wait' });
+    const { roomService } = await import('../../src/lib/livekit.js');
+    expect(roomService.sendData).not.toHaveBeenCalled();
+    // The SDK polls: paid but not on the stream yet reads 'sent'.
+    checker.on('GET /points/spends/:id', () => ({ body: { id: 'sp-wait', status: 'ok', type: 'boost' } }));
+    expect((await app.inject({ method: 'GET', url: '/points/spends/sp-wait', headers: auth.fan })).json().status).toBe('sent');
+    await followSpends();
+    expect(roomService.sendData).toHaveBeenCalledTimes(1);
+    const view = (await app.inject({ method: 'GET', url: '/points/spends/sp-wait', headers: auth.fan })).json();
+    expect(view).toMatchObject({ status: 'ok', boost: { message: 'later', sender: 'fan' } });
+    setWaitingStore(null);
   });
 
   it('needs a signed-in account', async () => {

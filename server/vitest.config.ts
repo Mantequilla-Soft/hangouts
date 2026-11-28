@@ -17,6 +17,10 @@ export default defineConfig({
       STREAM_KEY_SECRET: '',
       // Clip and stream-stats reporting to the checker stays off in tests.
       STREAM_STATS_SECRET: '',
+      // Points go to the checker: never the real one (test/helpers/fakeChecker.ts).
+      POINTS_API_URL: '',
+      POINTS_INTERNAL_SECRET: '',
+      MEMBERSHIPS_API_URL: '',
     },
   },
 });

@@ -7,11 +7,13 @@ import { sweepPublishStates } from './lib/streamVodPublish.js';
 import { startStreamStatsSampler } from './lib/streamStats.js';
 import { reconcileHeadlessRooms } from './lib/headlessStreams.js';
 import { sweepBacklogs, flushBacklog } from './lib/chatBacklog.js';
-import { sweepPolls } from './lib/polls.js';
+import { reportPredictions, sweepPolls } from './lib/polls.js';
 import { sweepRaids } from './lib/raids.js';
 import { flushPoints, startPointsSampler, sweepPoints } from './lib/points.js';
-import { setPointsLogWriter } from './lib/pointsLedger.js';
-import { hivePointsLogWriter } from './lib/pointsChain.js';
+import { pointsApiConfigured, startPointsOutbox } from './lib/pointsClient.js';
+import { startLiveSpends } from './lib/liveSpend.js';
+import { startMemberAlerts } from './lib/memberAlerts.js';
+import { sweepShopRooms } from './lib/liveShop.js';
 
 const server = await buildApp();
 await server.listen({ port: config.PORT, host: '0.0.0.0' });
@@ -22,12 +24,19 @@ startBoostListener((msg, detail) => {
 // Poll live standalone streams for peak viewers + end/duration (no LiveKit
 // webhook is wired). No-op unless STREAM_STATS_SECRET is set.
 startStreamStatsSampler();
-// Channel points for watching and streaming, counted once a minute; every
-// movement batched into the ledger and logged on Hive (custom_json).
-const pointsWriter = hivePointsLogWriter();
-setPointsLogWriter(pointsWriter);
-if (!pointsWriter) server.log.warn('[Points] no POINTS_LOG_POSTING_KEY: movements are kept in Mongo but not logged on Hive yet');
+// 3Speak Points are the checker's: watching, chatting and streaming are
+// counted here once a minute and sent in batches (the outbox keeps them while
+// the checker is down); live spends waiting for Magi are followed here.
+if (!pointsApiConfigured()) server.log.warn('[Points] POINTS_API_URL or POINTS_INTERNAL_SECRET not set: earnings wait in the outbox, spends answer 503');
 startPointsSampler();
+startPointsOutbox((msg) => server.log.warn(msg));
+void startLiveSpends();
+// The running predictions, every minute: the checker gives back the stakes
+// of one this server lost (a restart).
+setInterval(() => { void reportPredictions(); }, 60 * 1000).unref();
+// New channel members announced in their channel's live rooms (off without
+// MEMBERSHIPS_API_URL).
+startMemberAlerts((msg) => server.log.warn(msg));
 
 // Headless (OBS) streams live in an in-memory session map, which a restart
 // loses. Re-adopt any that are still publishing and tear down the rest — now,
@@ -49,6 +58,7 @@ setInterval(() => {
       sweepPolls(names);
       sweepPoints();
       sweepRaids(names);
+      if (pointsApiConfigured()) await sweepShopRooms(names).catch((err) => server.log.warn({ err }, 'points shop room sweep failed'));
     } catch (err) {
       server.log.warn({ err }, 'room-data sweep failed');
     }
@@ -62,8 +72,8 @@ for (const sig of ['SIGTERM', 'SIGINT'] as const) {
   process.once(sig, () => {
     // Never hold a shutdown up for long: three seconds, then exit regardless.
     setTimeout(() => process.exit(0), 3000).unref();
-    // Pay out the earnings waiting for the next batch (the chain log follows
-    // after the restart: the rows wait in Mongo).
-    void Promise.allSettled([flushBacklog(), flushPoints(Date.now(), { chain: false })]).finally(() => process.exit(0));
+    // Put the earnings of the batch not cut yet into the outbox (sent after
+    // the restart: no time to wait for the checker now).
+    void Promise.allSettled([flushBacklog(), flushPoints(Date.now(), { send: false })]).finally(() => process.exit(0));
   });
 }

@@ -1,29 +1,25 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ParticipantInfo_Kind } from '@livekit/protocol';
 import {
-  BATTLE_POINTS, BOOST_POINTS_MAX, CHAT_POINTS_PER_MIN_MAX, PAIR_REWARD_GAP_MS, POINTS_START, RAID_POINTS,
-  STREAM_POINTS_PER_MIN, WATCH_POINTS_PER_MIN, boostReward, chatWords, earnForBattle, earnForBoost, earnForChat,
-  earnForRaid, expirePoints, flushPoints, memoryPointsStore, minuteRewards, pointsAccount, pointsHistory, resetPointsEarning,
-  setPointsStore, spendPoints,
+  BATTLE_POINTS, BOOST_POINTS_MAX, CHAT_POINTS_PER_MIN_MAX, PAIR_REWARD_GAP_MS, PREMHELD_LEAD_MS, RAID_POINTS,
+  STREAM_POINTS_PER_MIN, WATCH_POINTS_PER_MIN, awardScheduledStart, boostReward, chatWords, cutBatch, earnForBattle, earnMinute,
+  earnForBoost, earnForChat, earnForRaid, flushPoints, minuteRewards, pointsAccount, resetPointsEarning, sendAwards,
 } from '../../src/lib/points.js';
-import {
-  decodePointsLog, encodePointsLog, logPendingToChain, memoryLedgerStore, newRow, replayPointsLog, setLedgerStore,
-  setPointsLogWriter,
-} from '../../src/lib/pointsLedger.js';
+import { fakeChecker, type FakeChecker } from '../helpers/fakeChecker.js';
 
-let store: ReturnType<typeof memoryPointsStore>;
-let ledger: ReturnType<typeof memoryLedgerStore>;
-// Earnings are paid out with the batch.
-const flush = () => flushPoints(Date.now(), { chain: false });
-
+let checker: FakeChecker;
 beforeEach(() => {
-  store = memoryPointsStore();
-  setPointsStore(store);
-  ledger = memoryLedgerStore();
-  setLedgerStore(ledger);
-  setPointsLogWriter(null);
+  checker = fakeChecker();
   resetPointsEarning();
 });
+afterEach(() => { checker.uninstall(); });
+
+/** What the waiting batch would send, by `user|kind`. */
+function batch(now = Date.now()) {
+  const out = new Map<string, { amount?: number; units?: number; ref?: string; id: string }>();
+  for (const r of cutBatch(now)) out.set(`${r.user}|${r.kind}${r.ref ? `|${r.ref}` : ''}`, { id: r.id, amount: r.amount, units: r.units, ref: r.ref });
+  return out;
+}
 
 const live = (extra: Record<string, unknown> = {}) => JSON.stringify({
   mode: 'standalone', host: 'badadib', liveAt: '2026-11-18T10:00:00Z', ...extra,
@@ -96,8 +92,9 @@ describe('chat', () => {
     expect(earnForChat('fan', 'more words', t + 3000)).toBe(0);
     expect(earnForChat('fan', 'next minute', t + 60_000)).toBe(2);
     expect(earnForChat('guest-x1', 'hi there', t)).toBe(0);
-    await flush();
-    expect(store.balances.get('fan')).toBe(POINTS_START + CHAT_POINTS_PER_MIN_MAX + 2);
+    const b = batch(t + 70_000);
+    expect([...b.values()].reduce((n, r) => n + (r.amount ?? 0), 0)).toBe(CHAT_POINTS_PER_MIN_MAX + 2);
+    expect([...b.keys()].every((k) => k === 'fan|chat')).toBe(true);
   });
 });
 
@@ -116,98 +113,89 @@ describe('boosts, raids and battles', () => {
     expect(earnForRaid('badadib', 'fan2', t)).toBe(RAID_POINTS);
     expect(earnForRaid('fan2', 'badadib', t + 60_000)).toBe(0);
     expect(earnForRaid('badadib', 'fan2', t + PAIR_REWARD_GAP_MS)).toBe(RAID_POINTS);
-    await flush();
-    expect(store.balances.get('badadib')).toBe(POINTS_START + 2 * RAID_POINTS);
-    expect(store.balances.has('fan2')).toBe(false);
+    const b = batch(t + PAIR_REWARD_GAP_MS);
+    expect(b.get('badadib|raid|fan2')?.amount).toBe(2 * RAID_POINTS);
+    expect([...b.keys()].some((k) => k.startsWith('fan2|'))).toBe(false);
   });
 
   it('a full-time battle pays both hosts, once an hour per pair', async () => {
     const t = 1_800_000_000_000;
     expect(earnForBattle('badadib', 'fan2', t)).toBe(BATTLE_POINTS);
     expect(earnForBattle('fan2', 'badadib', t + 1000)).toBe(0);
-    await flush();
-    expect(store.balances.get('badadib')).toBe(POINTS_START + BATTLE_POINTS);
-    expect(store.balances.get('fan2')).toBe(POINTS_START + BATTLE_POINTS);
+    const b = batch(t + 2000);
+    expect(b.get('badadib|battle|fan2')?.amount).toBe(BATTLE_POINTS);
+    expect(b.get('fan2|battle|badadib')?.amount).toBe(BATTLE_POINTS);
   });
 });
 
-describe('spending', () => {
-  it('takes points only when the balance covers them', async () => {
-    expect(await spendPoints('fan', 600, 'badadib-live')).toBe(POINTS_START - 600);
-    expect(await spendPoints('fan', 600)).toBeNull();
-    expect(store.balances.get('fan')).toBe(POINTS_START - 600);
-    expect(ledger.rows).toMatchObject([{ user: 'fan', delta: -600, kind: 'spend', ref: 'badadib-live', tx: null }]);
+describe('the batch', () => {
+  it('one row per account, kind and ref, with no stream on chat; ids fixed when the batch is cut', async () => {
+    const t = 1_800_000_000_000;
+    earnForChat('fan', 'hello there', t);
+    earnForChat('fan', 'and again', t + 500);
+    earnForRaid('badadib', 'fan2', t);
+    const rows = cutBatch(t + 1000);
+    expect(rows).toEqual(expect.arrayContaining([
+      { id: expect.stringMatching(/^chat:[a-z0-9]+:fan:2027-01-15$/), user: 'fan', kind: 'chat', amount: 4, at: t },
+      { id: expect.stringMatching(/^raid:[a-z0-9]+:badadib:2027-01-15:fan2$/), user: 'badadib', kind: 'raid', ref: 'fan2', amount: RAID_POINTS, at: t },
+    ]));
+    expect(rows).toHaveLength(2);
+    expect(cutBatch(t + 2000)).toEqual([]);
+  });
+
+  it('watching and streaming: base points and minutes, no stream on the record', () => {
+    const t = 1_800_000_000_000;
+    const minute = minuteRewards([{ metadata: live(), participants: [studio, p('fan')] }]);
+    earnMinute(minute, t);
+    earnMinute(minute, t + 60_000);
+    const b = batch(t + 120_000);
+    expect(b.get('fan|watch')).toMatchObject({ amount: 2 * WATCH_POINTS_PER_MIN, units: 2 });
+    expect(b.get('badadib|stream')).toMatchObject({ amount: 2 * STREAM_POINTS_PER_MIN, units: 2 });
+    expect(b.get('fan|watch')?.ref).toBeUndefined();
+  });
+
+  it('a batch never runs across a UTC midnight: the checker caps each day', () => {
+    const midnight = Date.UTC(2027, 0, 16);
+    earnForChat('fan', 'late night', midnight - 1000);
+    earnForChat('fan', 'early morning', midnight + 1000);
+    const rows = cutBatch(midnight + 2000);
+    expect(rows.map((r) => r.id.split(':').pop()).sort()).toEqual(['2027-01-15', '2027-01-16']);
+  });
+
+  it('flushPoints puts the batch in the outbox and sends it: every row once', async () => {
+    earnForBoost('fan', 1, 'room-1');
+    await flushPoints();
+    const [call] = checker.callsTo('POST /points/internal/earn');
+    expect(call.body.rows).toEqual([expect.objectContaining({ user: 'fan', kind: 'boost', ref: 'room-1', amount: 200 })]);
+    expect(await checker.outbox.count()).toBe(0);
+    await flushPoints();
+    expect(checker.callsTo('POST /points/internal/earn')).toHaveLength(1);
+  });
+
+  it('on shutdown the batch is only queued (sent after the restart)', async () => {
+    earnForChat('fan', 'bye now');
+    await flushPoints(Date.now(), { send: false });
+    expect(await checker.outbox.count()).toBe(1);
   });
 });
 
-describe('the ledger and the Hive log', () => {
-  it('a batch pays out once per account and kind, with no stream on watching and chat', async () => {
-    earnForChat('fan', 'hello there', 1_800_000_000_000);
-    earnForChat('fan', 'and again', 1_800_000_000_500);
-    earnForRaid('badadib', 'fan2');
-    expect(store.balances.has('fan')).toBe(false); // not before the batch
-    await flush();
-    expect(store.balances.get('fan')).toBe(POINTS_START + 4);
-    expect(ledger.rows.map((r) => [r.user, r.delta, r.kind, r.ref])).toEqual([
-      ['fan', 4, 'chat', undefined],
-      ['badadib', RAID_POINTS, 'raid', 'fan2'],
-    ]);
-    expect((await pointsHistory('Fan', 10)).map((r) => r.delta)).toEqual([4]);
+describe('awards', () => {
+  it('go out under their award id, for Hive accounts only; the checker decides the amount', async () => {
+    await sendAwards([
+      { id: 'clip:abc123', user: 'Fan', kind: 'clip', ref: 'badadib' },
+      { id: 'clip:def456', user: 'guest-x1', kind: 'clip', ref: 'badadib' },
+    ], 1_800_000_000_000);
+    const rows = checker.callsTo('POST /points/internal/earn').flatMap((c) => c.body.rows);
+    expect(rows).toEqual([{ id: 'clip:abc123', user: 'fan', kind: 'clip', ref: 'badadib', at: 1_800_000_000_000 }]);
   });
 
-  it('logs unlogged rows as custom_json and keeps them for the next try when Hive fails', async () => {
-    await ledger.insert([newRow('fan', 10, 'watch', 1_800_000_000_000), newRow('badadib', -2500, 'spend', 1_800_000_030_000, 'x-room')]);
-    const sent: string[] = [];
-    setPointsLogWriter(async () => { throw new Error('down'); });
-    expect(await logPendingToChain()).toBe(0);
-    expect(ledger.rows.every((r) => r.tx === null)).toBe(true);
-    setPointsLogWriter(async (json) => { sent.push(json); return 'tx1'; });
-    expect(await logPendingToChain()).toBe(1);
-    expect(ledger.rows.every((r) => r.tx === 'tx1')).toBe(true);
-    expect(JSON.parse(sent[0])).toEqual({ v: 1, at: 1_800_000_000, m: [['fan', 10, 'w', 0], ['badadib', -2500, 'x', 30, 'x-room']] });
-    expect(await logPendingToChain()).toBe(0);
-  });
-
-  it('splits big batches under the custom_json size limit and decodes them back', () => {
-    const rows = Array.from({ length: 600 }, (_, i) => newRow(`user${i}`, 10, 'watch', 1_800_000_000_000));
-    const payloads = encodePointsLog(rows);
-    expect(payloads.length).toBeGreaterThan(1);
-    for (const p of payloads) expect(Buffer.byteLength(p.json)).toBeLessThanOrEqual(7600);
-    const back = payloads.flatMap((p) => decodePointsLog(p.json) ?? []);
-    expect(back).toHaveLength(600);
-    expect(back[0]).toEqual({ user: 'user0', delta: 10, kind: 'watch', at: 1_800_000_000_000 });
-    expect(decodePointsLog('{"v":2}')).toBeNull();
-    expect(decodePointsLog('nope')).toBeNull();
-  });
-
-  it('a replay rebuilds balances with the start amount, the floor of 0 and logged expiries', () => {
-    const day = 24 * 60 * 60 * 1000;
-    const balances = replayPointsLog([
-      { user: 'fan', delta: 500, kind: 'boost', at: 0 },
-      { user: 'fan', delta: -2000, kind: 'prediction', at: day },
-      { user: 'fan2', delta: 10, kind: 'watch', at: day },
-      { user: 'fan2', delta: -10, kind: 'expire', at: 91 * day },
-      { user: 'fan2', delta: 10, kind: 'watch', at: 92 * day },
-    ], POINTS_START);
-    expect(balances.get('fan')?.balance).toBe(0);
-    expect(balances.get('fan2')?.balance).toBe(POINTS_START + 10);
-  });
-
-  it('an expiry resets the balance and is a logged movement, in the history and on the chain', async () => {
-    const day = 24 * 60 * 60 * 1000;
-    await store.apply(new Map([['fan', 700], ['fan2', -300], ['fan3', 0]]));
-    expect((await store.details('fan')).expiresAt).toBeInstanceOf(Date);
-    expect(await expirePoints(Date.now() + 89 * day)).toBe(0);
-    const later = Date.now() + 91 * day;
-    expect(await expirePoints(later)).toBe(3);
-    expect(store.balances.size).toBe(0);
-    // Back to the start: -700 for fan, +300 for fan2, nothing to log for fan3.
-    expect(ledger.rows.map((r) => [r.user, r.delta, r.kind])).toEqual([['fan', -700, 'expire'], ['fan2', 300, 'expire']]);
-    const sent: string[] = [];
-    setPointsLogWriter(async (json) => { sent.push(json); return 'tx9'; });
-    await logPendingToChain();
-    const back = decodePointsLog(sent[0]) ?? [];
-    expect(back.map((m) => m.kind)).toEqual(['expire', 'expire']);
-    expect(replayPointsLog([{ user: 'fan', delta: 700, kind: 'boost', at: 0 }, ...back], POINTS_START).get('fan')?.balance).toBe(POINTS_START);
+  it('a scheduled event started on time pays premheld, not one scheduled just now or started late', async () => {
+    const at = 1_800_000_000_000;
+    const ev = { id: 'evt123456', hostUsername: 'badadib', scheduledAt: new Date(at).toISOString(), createdAt: new Date(at - PREMHELD_LEAD_MS).toISOString() };
+    expect(await awardScheduledStart(ev, at + 60_000)).toBe(true);
+    expect(await awardScheduledStart({ ...ev, createdAt: new Date(at - 60_000).toISOString() }, at)).toBe(false);
+    expect(await awardScheduledStart(ev, at + 20 * 60_000)).toBe(false);
+    const rows = checker.callsTo('POST /points/internal/earn').flatMap((c) => c.body.rows);
+    expect(rows).toEqual([expect.objectContaining({ id: 'premheld:evt123456', user: 'badadib', kind: 'premheld' })]);
   });
 });

@@ -5,6 +5,7 @@ import { HangoutsContext } from '../context/HangoutsContext.js';
 import { useStreamContext } from '../components/room/StandaloneWatch.js';
 import { mergeChatLines, parseBacklog, type ChatSystemInfo } from '../lib/chatBacklog.js';
 import { readChatPacket, type DataSender } from '../lib/dataTrust.js';
+import type { MemberLook } from '../lib/memberships.js';
 
 export interface ChatMessage {
   id: string;
@@ -17,6 +18,10 @@ export interface ChatMessage {
   /** A line the server wrote, not a person: a raid arriving. ChatPanel draws
    *  it from labels; `text` is the English fallback. */
   system?: ChatSystemInfo;
+  /** The author is a member of the room's channel: their member colour,
+   *  badge name and months. Only from the server (the backlog, or its
+   *  `chat-member` packet), never from the sender. */
+  member?: MemberLook;
 }
 
 const TOPIC = 'chat';
@@ -42,6 +47,9 @@ const listeners = new Set<() => void>();
  *  kept so a backlog that arrives later cannot bring them back. */
 let removedIds = new Set<string>();
 let purgedIdentities = new Set<string>();
+/** Member looks the server vouched for in this room, by identity: a member's
+ *  next live line wears it at once, before its own packet arrives. */
+let memberLooks = new Map<string, MemberLook>();
 /** When the backlog was last asked for, per Room object (one fetch per connect,
  *  however many useChat callers mount). */
 let backlogAskedAt = new WeakMap<object, number>();
@@ -55,12 +63,27 @@ function pushMessage(msg: ChatMessage) {
   // arrives more than once. Dedupe on id (identity + timestamp).
   if (messages.some((m) => m.id === msg.id)) return;
   if (removedIds.has(msg.id) || purgedIdentities.has(msg.identity)) return;
-  messages = [...messages, msg];
+  const known = !msg.system && !msg.member ? memberLooks.get(msg.identity) : undefined;
+  messages = [...messages, known ? { ...msg, member: known } : msg];
+  emit();
+}
+
+/** The server says this line's author is a member of the channel. */
+function markMember(id: string, identity: string, member: MemberLook) {
+  memberLooks.set(identity, member);
+  if (!messages.some((m) => m.id === id || (m.identity === identity && !m.member && !m.system))) return;
+  messages = messages.map((m) => ((m.id === id || (m.identity === identity && !m.system)) ? { ...m, member } : m));
   emit();
 }
 
 /** Lines from the server's backlog, merged under what arrived live. */
 function mergeBacklog(lines: ChatMessage[]) {
+  for (const l of lines) if (l.member && !memberLooks.has(l.identity)) memberLooks.set(l.identity, l.member);
+  // A line that arrived live before the server's look gets it from its backlog copy.
+  const looks = new Map(lines.filter((l) => l.member).map((l) => [l.id, l.member!]));
+  if (looks.size && messages.some((m) => !m.member && looks.has(m.id))) {
+    messages = messages.map((m) => (!m.member && looks.has(m.id) ? { ...m, member: looks.get(m.id) } : m));
+  }
   const next = mergeChatLines(messages, lines, removedIds, purgedIdentities);
   if (next === messages) return;
   messages = next;
@@ -107,6 +130,7 @@ export function useChat() {
     messages = [];
     removedIds = new Set();
     purgedIdentities = new Set();
+    memberLooks = new Map();
     emit();
   }, [room]);
 
@@ -143,6 +167,7 @@ export function useChat() {
     if (!packet) return;
     if (packet.kind === 'delete') removeMessage(packet.id);
     else if (packet.kind === 'purge') purgeIdentity(packet.identity);
+    else if (packet.kind === 'member') markMember(packet.id, packet.identity, packet.member);
     else pushMessage(packet.line);
   }, []);
 
@@ -204,6 +229,15 @@ export function __resetChatStore(): void {
   currentRoom = null;
   removedIds = new Set();
   purgedIdentities = new Set();
+  memberLooks = new Map();
   backlogAskedAt = new WeakMap();
   emit();
 }
+
+/** Test helpers: what the shared store does with the server's packets. */
+export const __chatStore = {
+  push: (m: ChatMessage) => pushMessage(m),
+  markMember: (id: string, identity: string, member: MemberLook) => markMember(id, identity, member),
+  mergeBacklog: (lines: ChatMessage[]) => mergeBacklog(lines),
+  get: () => messages,
+};
