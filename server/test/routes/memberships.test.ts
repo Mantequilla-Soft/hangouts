@@ -71,6 +71,7 @@ const ALICE = {
 const checker = {
   settings: new Map<string, Record<string, unknown>>(),
   members: new Map<string, Record<string, unknown>>(),
+  posts: new Map<string, Record<string, unknown>>(),
   calls: [] as string[],
 };
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -87,6 +88,8 @@ const fakeFetch = vi.fn(async (input: string | URL | Request) => {
     const l = checker.members.get(`${q.get('channel')}|${q.get('user')}`);
     return json(200, l ? { member: true, since: '2026-09-01T00:00:00Z', paidUntil: '2026-12-28T00:00:00Z', ...l } : { member: false });
   }
+  const post = /^\/memberships\/posts\/([a-z0-9.-]+)\/([a-z0-9-]+)$/.exec(url.pathname);
+  if (post) return checker.posts.has(`${post[1]}/${post[2]}`) ? json(200, checker.posts.get(`${post[1]}/${post[2]}`)) : json(404, {});
   const m = /^\/memberships\/([a-z0-9.-]+)$/.exec(url.pathname);
   if (m) return checker.settings.has(m[1]) ? json(200, checker.settings.get(m[1])) : json(404, {});
   return json(404, {});
@@ -153,6 +156,10 @@ beforeEach(() => {
   checker.settings.set('alice', ALICE);
   checker.members.clear();
   checker.members.set('alice|fan', { color: '#ff8800', badgeName: 'Crew', months: 4 });
+  checker.posts.clear();
+  checker.posts.set('alice/secret-vlog', { oneTime: true, offerId: 11, asset: 'token:vsc1test', price: 250 });
+  checker.posts.set('alice/hbd-vlog', { oneTime: true, offerId: 12, asset: 'hbd', price: 2 });
+  checker.posts.set('alice/members-vlog', { oneTime: false });
   checker.calls.length = 0;
   points = memoryPointsStore();
   setPointsStore(points);
@@ -505,5 +512,59 @@ describe('POST /points/playlists/buy', () => {
     expect((await buyList('fan')).json().code).toBe('not_points');
     setTokenEnabled(false);
     expect((await buyList('fan')).json().code).toBe('token_required');
+  });
+});
+
+describe('POST /points/posts/buy', () => {
+  const buyPost = (who: string, body: Record<string, unknown> = {}) => call('POST', '/points/posts/buy', who, { author: 'alice', permlink: 'secret-vlog', ...body });
+
+  it('anyone but the author buys it once; the price goes straight to the author', async () => {
+    setTokenEnabled(true);
+    const res = await buyPost('bob');
+    expect(res.statusCode).toBe(201);
+    expect(res.json().payment).toMatchObject({ type: 'post', author: 'alice', permlink: 'secret-vlog', amount: 250, status: 'ok' });
+    expect(magiCalls).toEqual([
+      { user: 'bob', action: 'approve', payload: { spender: 'contract:vsc1subs', amount: '250' }, contract: 'vsc1test' },
+      { user: 'bob', action: 'pay_offer', payload: '11', contract: 'vsc1subs' },
+    ]);
+    expect(bal('bob')).toBe(9_750);
+    expect(bal('alice')).toBe(10_250);
+    expect(ledger.rows.find((r) => r.user === 'bob')).toMatchObject({ delta: -250, ref: 'post:alice/secret-vlog', mint: 'chain' });
+    const s = await call('GET', `/points/spends/${res.json().payment.id}`, 'bob');
+    expect(s.json()).toMatchObject({ status: 'ok', type: 'post', permlink: 'secret-vlog' });
+  });
+
+  it('not for sale, not in points, your own, token off', async () => {
+    setTokenEnabled(true);
+    const off = await buyPost('bob', { permlink: 'members-vlog' });
+    expect(off.statusCode).toBe(404);
+    expect(off.json().code).toBe('not_for_sale');
+    expect((await buyPost('bob', { permlink: 'nope' })).json().code).toBe('not_for_sale');
+    expect((await buyPost('bob', { permlink: 'hbd-vlog' })).json().code).toBe('not_points');
+    const own = await buyPost('alice');
+    expect(own.statusCode).toBe(400);
+    expect(own.json().code).toBe('own');
+    setTokenEnabled(false);
+    const t = await buyPost('bob');
+    expect(t.statusCode).toBe(409);
+    expect(t.json().code).toBe('token_required');
+    expect(magiCalls).toHaveLength(0);
+  });
+
+  it('without posting authority: the wallet signs approve, then pay', async () => {
+    setTokenEnabled(true);
+    chain.authority = false;
+    const first = await buyPost('bob');
+    expect(first.statusCode).toBe(428);
+    expect(first.json().txField).toBe('approveTx');
+    const approveTx = nextTx();
+    txs.set(approveTx, { status: 'ok', caller: 'hive:bob', contract: 'vsc1test', action: 'approve', payload: JSON.stringify({ spender: 'contract:vsc1subs', amount: '250' }) });
+    const second = await buyPost('bob', { approveTx });
+    expect(second.json()).toMatchObject({ txField: 'payTx' });
+    expect(JSON.parse(second.json().op[1].json)).toMatchObject({ contract_id: 'vsc1subs', action: 'pay_offer', payload: '11' });
+    const payTx = nextTx();
+    txs.set(payTx, { status: 'ok', caller: 'hive:bob', contract: 'vsc1subs', action: 'pay_offer', payload: '11' });
+    expect((await buyPost('bob', { approveTx, payTx })).statusCode).toBe(201);
+    expect(bal('alice')).toBe(10_250);
   });
 });

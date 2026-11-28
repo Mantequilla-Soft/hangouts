@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { config } from '../config.js';
 import { MISSING_AUTHORITY_RE, contractCallOp, hiveAddress, magi, tokenContract } from './magi.js';
 import {
-  activeSettings, forgetMembership, membershipCheck, paidPlaylist,
+  activeSettings, forgetMembership, membershipCheck, paidPlaylist, paidPost,
 } from './memberships.js';
 import { pointsStore } from './points.js';
 import { ledgerStore, newRow } from './pointsLedger.js';
@@ -10,7 +10,8 @@ import { PointsSpendError, SPEND_WAIT_MS, chainBalance, insufficient, spendSigne
 import { memoryCol, mongoCol, type Col } from './shopDb.js';
 
 /**
- * Paying a channel membership, or a paid playlist, with 3Speak Points (3SP).
+ * Paying a channel membership, a paid playlist or a single post sold once
+ * (spec section 6) with 3Speak Points (3SP).
  *
  * The Okinoko subs contract takes the token like this: the payer `approve`s
  * the subs contract as spender on the token for the price, then calls subs
@@ -40,7 +41,7 @@ const BUSY_MS = 10 * 60 * 1000;
 const ACCOUNT_RE = /^[a-z][a-z0-9.-]{2,15}$/;
 const TX_RE = /^[0-9a-f]{40}$/;
 
-export type MemberPayKind = 'join' | 'playlist';
+export type MemberPayKind = 'join' | 'playlist' | 'post';
 
 export interface MemberPayDoc {
   id: string;
@@ -51,6 +52,8 @@ export interface MemberPayDoc {
   offerId: number;
   interval?: string;
   playlistId?: string;
+  /** A post bought once (kind 'post'): its permlink; `channel` is its author. */
+  permlink?: string;
   amount: number;
   /** The subs contract's pay_offer payload. */
   payload: string;
@@ -100,6 +103,7 @@ export interface PayPlan {
   offerId: number;
   interval?: string;
   playlistId?: string;
+  permlink?: string;
   amount: number;
   payload: string;
 }
@@ -155,6 +159,23 @@ export async function planPlaylist(user: string, input: { channel?: unknown; pla
   return { kind: 'playlist', channel: pl.channel, offerId: pl.offerId, playlistId: id, amount: wholePoints(pl.price), payload: `${pl.offerId}` };
 }
 
+/**
+ * A members-only post its author sells once (spec section 6): anyone may buy
+ * it, member or not, except the author. The price is the checker's.
+ */
+export async function planPost(user: string, input: { author?: unknown; permlink?: unknown }): Promise<PayPlan> {
+  const u = acct(user);
+  const author = acct(input.author);
+  const permlink = typeof input.permlink === 'string' ? input.permlink.trim() : '';
+  if (!ACCOUNT_RE.test(author) || !/^[a-z0-9-]{1,255}$/.test(permlink)) throw new MemberPayError(400, 'invalid', 'Which video?');
+  if (author === u) throw new MemberPayError(400, 'own', 'This is your own video.');
+  let post;
+  try { post = await paidPost(author, permlink); } catch { throw unavailable(); }
+  if (!post) throw new MemberPayError(404, 'not_for_sale', 'This video cannot be bought on its own.');
+  if (post.asset !== pointsAsset()) throw new MemberPayError(409, 'not_points', 'This video is not paid in points.');
+  return { kind: 'post', channel: author, offerId: post.offerId, permlink, amount: wholePoints(post.price), payload: `${post.offerId}` };
+}
+
 // ── the two calls ─────────────────────────────────────────────────────────
 
 const approvePayload = (amount: number) => ({ spender: `contract:${subsContract()}`, amount: String(amount) });
@@ -195,12 +216,13 @@ async function patch(doc: MemberPayDoc, from: MemberPayDoc['status'][], set: Par
 
 /** Paid on chain: the Mongo balances and ledger follow (the points moved with transferFrom, nothing to mint or burn). */
 async function settle(doc: MemberPayDoc, now: number): Promise<void> {
-  const ref = doc.kind === 'join' ? `member:${doc.channel}` : `playlist:${doc.playlistId}`;
+  const ref = doc.kind === 'join' ? `member:${doc.channel}`
+    : doc.kind === 'post' ? `post:${doc.channel}/${doc.permlink}` : `playlist:${doc.playlistId}`;
   const deltas = new Map<string, number>([[doc.user, -doc.amount]]);
   const rows = [newRow(doc.user, -doc.amount, 'transfer', now, ref, 'chain')];
   // A one-time offer pays the creator at once; a membership's points wait in
   // the subs contract until it is collected (they are not the creator's yet).
-  if (doc.kind === 'playlist') {
+  if (doc.kind !== 'join') {
     deltas.set(doc.channel, doc.amount);
     rows.push(newRow(doc.channel, doc.amount, 'transfer', now, doc.user, 'chain'));
   }
@@ -284,6 +306,7 @@ export async function payWithPoints(
   const base = {
     id: newId(), user: u, kind: plan.kind, channel: plan.channel, offerId: plan.offerId,
     ...(plan.interval ? { interval: plan.interval } : {}), ...(plan.playlistId ? { playlistId: plan.playlistId } : {}),
+    ...(plan.permlink ? { permlink: plan.permlink } : {}),
     amount: plan.amount, payload: plan.payload, createdAt: Date.now(),
   };
 
@@ -306,7 +329,7 @@ export async function payWithPoints(
     throw signPay(u, plan, approveTx);
   } else {
     const busy = await pays().find({ user: u, channel: plan.channel, kind: plan.kind, status: { $in: ['approving', 'paying'] } }, { limit: 5 });
-    if (busy.some((d) => Date.now() - d.createdAt < BUSY_MS && d.playlistId === plan.playlistId)) {
+    if (busy.some((d) => Date.now() - d.createdAt < BUSY_MS && d.playlistId === plan.playlistId && d.permlink === plan.permlink)) {
       throw new MemberPayError(409, 'busy', 'Your last payment for this is still going through.');
     }
     let onChain: number;
@@ -352,9 +375,10 @@ export async function memberPayStatus(user: string, id: string): Promise<MemberP
 export function payView(d: MemberPayDoc): Record<string, unknown> {
   const status = d.status === 'approving' || d.status === 'paying' ? 'sent' : d.status;
   return {
-    id: d.id, status, amount: d.amount, type: d.kind === 'join' ? 'membership' : 'playlist',
+    id: d.id, status, amount: d.amount, type: d.kind === 'join' ? 'membership' : d.kind,
     tx: d.payTx ?? d.approveTx ?? null, channel: d.channel,
     ...(d.interval ? { interval: d.interval } : {}), ...(d.playlistId ? { playlistId: d.playlistId } : {}),
+    ...(d.permlink ? { author: d.channel, permlink: d.permlink } : {}),
     ...(d.error ? { message: d.error } : {}),
   };
 }

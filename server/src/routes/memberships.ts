@@ -4,7 +4,7 @@ import { checkBan } from '../middleware/checkBan.js';
 import { readRoomMeta, sessionUser } from '../lib/liveRoom.js';
 import { mutateRoomMetadata } from '../lib/roomMeta.js';
 import { activeSettings, memberDiscountPct, memberLook, membershipsEnabled } from '../lib/memberships.js';
-import { MemberPayError, payView, payWithPoints, planJoin, planPlaylist, pointsAsset } from '../lib/membershipPay.js';
+import { MemberPayError, payView, payWithPoints, planJoin, planPlaylist, planPost, pointsAsset } from '../lib/membershipPay.js';
 import { PointsSpendError, tokenLive } from '../lib/pointsToken.js';
 import { sendSpendError } from './pointsToken.js';
 import { forgetKnownRoom } from './chat.js';
@@ -19,6 +19,7 @@ import { forgetKnownRoom } from './chat.js';
  *   PUT  /rooms/:name/members-only     the host turns members-only chat on/off
  *   POST /points/memberships/join      join with 3SP (approve + subs pay_offer)
  *   POST /points/playlists/buy         buy a paid playlist with 3SP (members only)
+ *   POST /points/posts/buy             buy one members-only post its author sells once
  */
 
 const ACCOUNT = '^[a-z][a-z0-9.-]{2,15}$';
@@ -163,6 +164,37 @@ export const membershipRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.code(201).send({
         payment: payView(res.payment), balance: res.balance,
         message: 'The playlist is yours. It unlocks within a few minutes.',
+      });
+    } catch (err) { return fail(reply, err); }
+  });
+
+  // One members-only post its author sells once (anyone but the author).
+  fastify.post('/points/posts/buy', {
+    preHandler: [requireAuth, checkBan],
+    config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
+    schema: {
+      body: {
+        type: 'object', required: ['author', 'permlink'],
+        properties: {
+          author: { type: 'string', pattern: '^@?[a-z][a-z0-9.-]{2,15}$' },
+          permlink: { type: 'string', pattern: '^[a-z0-9-]{1,255}$' },
+          ...txProps,
+        },
+      },
+    },
+  }, async (request, reply) => {
+    const gated = await payGate(reply);
+    if (gated) return gated;
+    const body = request.body as { author: string; permlink: string; approveTx?: string; payTx?: string };
+    try {
+      const plan = await planPost(request.username, body);
+      const res = await payWithPoints(request.username, plan, { approveTx: body.approveTx, payTx: body.payTx });
+      if (res.state === 'pending') {
+        return reply.code(202).send({ pending: true, spendId: res.payment.id, message: 'Your video is being paid. It goes through as soon as that is confirmed.' });
+      }
+      return reply.code(201).send({
+        payment: payView(res.payment), balance: res.balance,
+        message: 'The video is yours. It unlocks within a few minutes.',
       });
     } catch (err) { return fail(reply, err); }
   });

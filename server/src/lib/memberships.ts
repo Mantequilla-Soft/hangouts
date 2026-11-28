@@ -293,6 +293,26 @@ export async function paidPlaylist(channel: string, playlistId: string): Promise
   return s?.paidPlaylists.find((p) => p.playlistId === id) ?? null;
 }
 
+/** A members-only post its author sells once (spec section 6). */
+export interface PaidPost { author: string; permlink: string; offerId: number; asset: string; price: number }
+
+/**
+ * The one-time price of a post (GET /memberships/posts/:author/:permlink):
+ * null when it is not for sale (`oneTime: false`, 404, or memberships off).
+ * Uncached: read before paying.
+ */
+export async function paidPost(author: string, permlink: string): Promise<PaidPost | null> {
+  const a = acct(author);
+  const p = String(permlink ?? '').trim();
+  if (!membershipsEnabled() || !ACCOUNT_RE.test(a) || !/^[a-z0-9-]{1,255}$/.test(p)) return null;
+  const raw = await getJson(`/memberships/posts/${encodeURIComponent(a)}/${encodeURIComponent(p)}`) as Record<string, unknown> | null;
+  if (!raw || raw.oneTime !== true) return null;
+  const price = Number(raw.price);
+  const offerId = Number(raw.offerId);
+  if (!Number.isInteger(offerId) || offerId < 0 || !Number.isFinite(price) || price <= 0 || typeof raw.asset !== 'string') return null;
+  return { author: a, permlink: p, offerId, asset: raw.asset, price };
+}
+
 // ── new members (the live alert) ──────────────────────────────────────────
 
 /**
