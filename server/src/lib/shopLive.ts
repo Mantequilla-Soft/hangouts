@@ -5,6 +5,7 @@ import { mutateRoomMetadata } from './roomMeta.js';
 import { OPTION_MAX, QUESTION_MAX } from './polls.js';
 import { isUserPremium } from './users.js';
 import { memoryCol, mongoCol, type Col } from './shopDb.js';
+import { emotesMembersOnly, isMember } from './memberships.js';
 import {
   registerShopItem, resolveOrder, shopNumber, shopRef, shopStores, ShopError, type ShopOrder,
 } from './pointsShop.js';
@@ -255,6 +256,8 @@ export const BOUNTY_MIN = () => shopNumber('BOUNTY_MIN', 100);
 
 registerShopItem({
   id: 'bounty',
+  // The pledge is the viewer's own amount: no member discount.
+  memberDiscount: false,
   quote: () => ({ enabled: true, min: BOUNTY_MIN(), hours: BOUNTY_TTL_MS / 3_600_000 }),
   async prepare(user, input) {
     const { room, host } = await liveRoom(input);
@@ -351,6 +354,12 @@ registerShopItem({
     const channel = account(input.channel);
     if (!/^[a-z][a-z0-9.-]{2,15}$/.test(channel)) throw new ShopError(400, 'invalid', 'Which channel?');
     if ((await stickerChannels(user)).includes(channel)) throw new ShopError(409, 'owned', 'You already have these stickers.');
+    // Member emotes (lib/memberships.ts): a channel whose creator made its
+    // set members-only does not sell it; its members have it already.
+    if (channel !== user && await emotesMembersOnly(channel).catch(() => false)) {
+      if (await isMember(channel, user).catch(() => false)) throw new ShopError(409, 'member', 'As a member of this channel you have its stickers already.');
+      throw new ShopError(403, 'members_only', 'These stickers are for members of this channel.', { channel, join: true });
+    }
     return { price: shopNumber('STICKERS', 1000), ref: shopRef('stickers', channel), channel, data: {} };
   },
   async fulfil(order) { return { channel: order.channel, set: STICKERS }; },

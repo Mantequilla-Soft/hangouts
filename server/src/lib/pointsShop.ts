@@ -3,6 +3,7 @@ import { config } from '../config.js';
 import { applyPointsNow, spendPoints } from './points.js';
 import { PointsSpendError, registerSpendCompleter, spendOnChain, tokenLive, type SpendPurpose } from './pointsToken.js';
 import { memoryCol, mongoCol, type Col } from './shopDb.js';
+import { discounted, memberDiscountPct } from './memberships.js';
 
 /**
  * The points shop: every way to spend 3Speak Points that is not a boost, a
@@ -34,6 +35,9 @@ export interface ShopOrder {
   user: string;
   item: string;
   price: number;
+  /** A channel member's discount (lib/memberships.ts): the price before it, and how much off. */
+  fullPrice?: number;
+  discountPct?: number;
   /** The ledger ref of the spend ('shop:<item>:<what>'). */
   ref: string;
   /** The account the item is for when not the buyer (a gift, a channel). */
@@ -83,6 +87,10 @@ export interface ShopItem {
   fulfil(order: ShopOrder): Promise<unknown>;
   /** A held order came back (refund) or is done: tidy up (a queue, a broadcast). */
   onResolved?(order: ShopOrder): Promise<void>;
+  /** False for items whose price the buyer picks (a pledge, a bid): no
+   *  member discount on those. Every other item for a channel is
+   *  shopDiscountPct cheaper for that channel's members. */
+  memberDiscount?: boolean;
 }
 
 const items = new Map<string, ShopItem>();
@@ -159,10 +167,16 @@ export async function buy(user: string, itemId: string, input: Record<string, un
   if (!item.quote().enabled) throw new ShopError(404, 'not_found', 'This cannot be bought right now.');
   const u = user.toLowerCase();
   const p = await item.prepare(u, input);
-  const price = Math.floor(p.price);
-  if (!(price >= 1)) throw new ShopError(400, 'invalid', 'That costs nothing.');
+  const fullPrice = Math.floor(p.price);
+  if (!(fullPrice >= 1)) throw new ShopError(400, 'invalid', 'That costs nothing.');
+  // Members of the channel the item is for pay less. The server's price,
+  // whatever the client shows.
+  const discountPct = item.memberDiscount !== false && p.channel
+    ? await memberDiscountPct(p.channel, u).catch(() => 0) : 0;
+  const price = discounted(fullPrice, discountPct);
   const order: ShopOrder = {
     id: newOrderId(), user: u, item: item.id, price, ref: p.ref,
+    ...(discountPct > 0 ? { fullPrice, discountPct } : {}),
     ...(p.target ? { target: p.target } : {}),
     ...(p.channel ? { channel: p.channel.toLowerCase() } : {}),
     data: p.data ?? {}, status: 'paying', createdAt: Date.now(),

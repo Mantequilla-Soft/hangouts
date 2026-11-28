@@ -91,7 +91,7 @@ the VOD can replay them.
 | Route | Auth | Body | Answer |
 |---|---|---|---|
 | `GET /rooms/:name/chat?limit=` | optional session, 60/min | | `{ messages }`, newest backlog (default size 300, `CHAT_BACKLOG_SIZE`). Lines of since-suspended accounts are dropped. 403 for `hive-internal` rooms without a session. |
-| `POST /rooms/:name/chat` | session OR LiveKit room token, 30/20 s | `{ text*, timestamp?, identity?, name?, livekitToken? }` | 201 (new) or 200 (duplicate) `{ ok: true }`. Guests can chat: they prove their identity with the room token they got from `/listen` (`livekitToken`). The stored name is never the body's `name` (kept only so older clients validate): a session line is named after the account, a guest line after the name in its room token. |
+| `POST /rooms/:name/chat` | session OR LiveKit room token, 30/20 s | `{ text*, timestamp?, identity?, name?, livekitToken? }` | 201 (new) or 200 (duplicate) `{ ok: true }`. Guests can chat: they prove their identity with the room token they got from `/listen` (`livekitToken`). The stored name is never the body's `name` (kept only so older clients validate): a session line is named after the account, a guest line after the name in its room token. A member of the room's channel: the line carries `member: { color, badgeName, months }` and a `{ type: 'chat-member', id, identity, member }` message goes on the `chat` topic. Members-only chat on (`meta.membersOnlyChat`): 403 `code: 'members_only'` for anyone but members, the host and moderators. |
 | `DELETE /rooms/:name/chat/:id` | session, host or mod, 60/min | | 204, and a `{ type: 'chat-delete', id }` message on the `chat` topic. |
 
 ## Polls, predictions and points
@@ -162,9 +162,9 @@ points:replay` (server) rebuilds every balance from the chain alone. Every chang
 | `GET /points/promote/quote` | none, cached 300 s | | `{ per24h, maxDays: 7, enabled }`: what promoting a 3Speak video costs (`PROMOTE_POINTS_PER_24H`, 5,000 a day); `enabled` while `POINTS_AWARD_SECRET` is set. |
 | `POST /points/promote` | session+ban, 10/min | `{ author*, permlink*, days*: 1..7, burnTx? }` | 201 `{ promotedUntil, balance }`; 202 `{ pending, spendId }` (poll `GET /points/spends/:id`, which then carries `promotedUntil`); 400 `code: 'too_long', maxDays` or `'insufficient'`; 409 `code: 'ineligible', reason` (the checker's), or `'failed'` when the checker turned the booking down ("Your points are back."); 428 `code: 'sign', op`; 503 checker unreachable; 404 without `POINTS_AWARD_SECRET`. |
 | `POST /points/transfer` | session+ban, 10/min | `{ to*, amount*: 1..10,000,000, post?: '<to>/<permlink>', burnTx? }` | 201 `{ balance, to, amount }`; 202 `{ pending, spendId }`; 400 `code: 'invalid'` (yourself, no such account, a tip not to the post's author) or `'insufficient'`; 428 `code: 'sign', op` (the Magi `transfer` for the wallet); 503 Hive or Magi unreachable. |
-| `POST /rooms/:name/polls` | session+ban, host, 20/5 min | `{ kind?: 'poll'\|'prediction', question*, options*, durationSec* }` | 201 `{ poll }`. Polls run 15 to 600 s, predictions up to 1800 s. |
-| `POST /rooms/:name/polls/:id/vote` | session+ban, 20/min | `{ option* }` | `{ poll, myVote }` |
-| `POST /rooms/:name/polls/:id/stake` | session+ban, 20/min | `{ option*, amount* }` | `{ poll, myStake, balance }` |
+| `POST /rooms/:name/polls` | session+ban, host, 20/5 min | `{ kind?: 'poll'\|'prediction', question*, options*, durationSec*, membersOnly? }` | 201 `{ poll }`. Polls run 15 to 600 s, predictions up to 1800 s. `membersOnly`: only the channel's members vote or stake (`poll.membersOnly: true`); 409 `code: 'perk_off'` unless the channel's memberships have `perks.polls`. |
+| `POST /rooms/:name/polls/:id/vote` | session+ban, 20/min | `{ option* }` | `{ poll, myVote }`; 403 `code: 'members_only'` on a members-only poll for a non-member. |
+| `POST /rooms/:name/polls/:id/stake` | session+ban, 20/min | `{ option*, amount* }` | `{ poll, myStake, balance }`; 403 `code: 'members_only'` as for votes. |
 | `POST /rooms/:name/polls/:id/end` | session+ban, host, 30/min | | `{ poll }` |
 | `POST /rooms/:name/polls/:id/resolve` | session+ban, host, 30/min | `{ winner*: 0\|1 }` | `{ poll }` (prediction only). |
 | `POST /rooms/:name/polls/:id/cancel` | session+ban, host, 30/min | | `{ poll }` |
@@ -242,6 +242,32 @@ spotlight, are off.
 | `GET /channels/:owner/requests` | none, cached 60 s | | `{ requests }`, open and delivered ones. |
 | `POST /points/requests/:id/deliver\|decline\|approve\|cancel` | session+ban, 30/min | `{ permlink }` (deliver) | `{ request }`; 403 not yours to do, 409 the wrong state. |
 | `GET /points/spotlight` | optional session | | `{ week, endsAt, min, step, top: { bid, user, author, permlink, mine } \| null }` |
+
+## Channel memberships
+
+The checker is the source of truth (`MEMBERSHIPS_API_URL`, its `/memberships/*`
+routes, cached 60 s). Empty = off: no member data, everything as before. A
+member of a room's channel (its host) chats with the channel's member colour
+(it wins over a bought colour in that room) and a badge with their months; the
+host can make the chat and single polls members-only; a channel with member
+emotes (`perks.emotes`) does not sell its sticker set to non-members (members
+have it); the channel's fixed-price shop items cost `shopDiscountPct` less for
+members (the order carries `fullPrice` and `discountPct`); a new member gets a
+`system: { kind: 'member', from, badge?, months }` line in the channel's live
+rooms when `perks.newMemberAlert` is on.
+
+Paying with points needs the 3SP token live and `SUBS_CONTRACT_ID`: the user's
+token `approve` (spender `contract:<subs>`) and then subs `pay_offer`, both
+signed by `POINTS_SPEND_SIGNER_POSTING_KEY` under the user's posting authority.
+Without it, a 428 `{ code: 'sign', op, txField, step }` asks the wallet to sign:
+`txField: 'approveTx'` first, then (sent again with it) `txField: 'payTx'`.
+
+| Route | Auth | Body | Answer |
+|---|---|---|---|
+| `GET /channels/:owner/membership` | optional session, 60/min | | `{ enabled: false }`, or `{ enabled: true, channel, color, badgeName, perks, shopDiscountPct, offers: [{ offerId, asset, intervals, points }], you: { member, look, discountPct } \| null }` |
+| `PUT /rooms/:name/members-only` | session+ban, host, 20/min | `{ chat* }` | `{ membersOnlyChat }` (room metadata `membersOnlyChat`); 409 `code: 'perk_off'` without `perks.chatOnly`; 404 `code: 'off'`. |
+| `POST /points/memberships/join` | session+ban, 10/min | `{ channel*, offerId*, interval*, approveTx?, payTx? }` | 201 `{ payment, balance, message }`; 202 `{ pending, spendId }` (poll `GET /points/spends/:id`, ids `mp-`, `type: 'membership'`); 409 `code: 'token_required'` while the token is off, `'not_points'`, `'busy'`, `'used'`; 400 `'invalid'`, `'own'`, `'insufficient'`; 404 `'not_found'`, `'no_offer'`, `'off'`; 428 `code: 'sign'`. |
+| `POST /points/playlists/buy` | session+ban, 10/min | `{ channel*, playlistId*, approveTx?, payTx? }` | as above (`type: 'playlist'`; the price is the one in the channel's `paidPlaylists`), plus 403 `code: 'members_only', channel, join: true` for non-members. |
 
 ## Raids
 
@@ -434,7 +460,7 @@ Built-in plugins: chess, fast draw, word guess. Game state travels on the `game`
 inside the handlers and are described above.
 
 <!-- routes:start (generated by server/scripts/list-routes.ts, do not edit by hand) -->
-159 routes.
+163 routes.
 
 | Method | Path | preHandler | Rate limit | Query | Body (`*` = required) |
 |---|---|---|---|---|---|
@@ -452,6 +478,7 @@ inside the handlers and are described above.
 | POST | `/boosts/ingest` | none | none |  | txId*: string, opIndex*: number, blockNum*: number, timestamp*: number, to*: string, amount*: string, memo*: string |
 | GET | `/boosts/ledger` | none | none | room: string |  |
 | GET | `/captions/status` | none | none |  |  |
+| GET | `/channels/:owner/membership` | none | 60 / 1 minute |  |  |
 | GET | `/channels/:owner/requests` | none | none |  |  |
 | GET | `/channels/:owner/rewards` | none | none |  |  |
 | GET | `/channels/:owner/supporters` | none | none |  |  |
@@ -486,6 +513,8 @@ inside the handlers and are described above.
 | PUT | `/points/cosmetics` | requireAuth, checkBan | 30 / 1 minute |  |  |
 | POST | `/points/daily` | requireAuth | 10 / 1 minute |  |  |
 | GET | `/points/events` | none | none |  |  |
+| POST | `/points/memberships/join` | requireAuth, checkBan | 10 / 1 minute |  | channel*: string, offerId*: integer, interval*: string, approveTx: string, payTx: string |
+| POST | `/points/playlists/buy` | requireAuth, checkBan | 10 / 1 minute |  | channel*: string, playlistId*: string, approveTx: string, payTx: string |
 | POST | `/points/promote` | requireAuth, checkBan | 10 / 1 minute |  | author*: string, permlink*: string, days*: integer, burnTx: string |
 | GET | `/points/promote/quote` | none | none |  |  |
 | POST | `/points/pwa` | requireAuth | 5 / 1 minute |  |  |
@@ -543,6 +572,7 @@ inside the handlers and are described above.
 | PATCH | `/rooms/:name/layout` | requireAuth, checkBan | none |  | layout: speaker\|grid\|single, focusedIdentity: string\|null, suppressScreenAutoFocus: boolean, chatOpen: boolean |
 | POST | `/rooms/:name/listen` | none | 60 / 5 minutes |  | displayName: string, silent: boolean, delivery: webrtc\|hls, hlsCapable: boolean |
 | PATCH | `/rooms/:name/live` | requireAuth | none |  | willPublishVod: boolean, portrait: boolean |
+| PUT | `/rooms/:name/members-only` | requireAuth, checkBan | 20 / 1 minute |  | chat*: boolean |
 | PATCH | `/rooms/:name/mods/:username` | requireAuth, checkBan | none |  | isMod*: boolean |
 | DELETE | `/rooms/:name/participants/:identity` | requireAuth, checkBan | none |  |  |
 | POST | `/rooms/:name/participants/:identity/ban` | requireAuth, checkBan | none |  |  |
@@ -554,7 +584,7 @@ inside the handlers and are described above.
 | GET | `/rooms/:name/poll-suggestions` | none | none |  |  |
 | POST | `/rooms/:name/poll-suggestions/:id/:action` | requireAuth | 30 / 1 minute |  | durationSec: integer |
 | GET | `/rooms/:name/polls` | none | 30 / 1 minute |  |  |
-| POST | `/rooms/:name/polls` | requireAuth, checkBan | 20 / 5 minutes |  | kind: poll\|prediction, question*: string, options*: string[], durationSec*: integer |
+| POST | `/rooms/:name/polls` | requireAuth, checkBan | 20 / 5 minutes |  | kind: poll\|prediction, question*: string, options*: string[], durationSec*: integer, membersOnly: boolean |
 | POST | `/rooms/:name/polls/:id/cancel` | requireAuth, checkBan | 30 / 1 minute |  |  |
 | POST | `/rooms/:name/polls/:id/end` | requireAuth, checkBan | 30 / 1 minute |  |  |
 | POST | `/rooms/:name/polls/:id/resolve` | requireAuth, checkBan | 30 / 1 minute |  | winner*: integer |

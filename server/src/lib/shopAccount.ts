@@ -290,6 +290,8 @@ export const requestOf = (o: ShopOrder): ContentRequest => ({
 
 const requestItem: ShopItem & { onExpired(o: ShopOrder): Promise<boolean> } = {
   id: 'request',
+  // The buyer picks the amount: no member discount.
+  memberDiscount: false,
   quote: () => ({ enabled: true, min: REQUEST_MIN(), openDays: REQUEST_OPEN_DAYS, reviewDays: REQUEST_REVIEW_DAYS }),
   async prepare(user, input) {
     const creator = await recipient(user, { to: input.creator });
@@ -378,6 +380,8 @@ export async function spotlightState(now = Date.now()): Promise<{ week: string; 
 
 const spotlightItem: ShopItem & { onExpired(o: ShopOrder): Promise<boolean> } = {
   id: 'spotlight',
+  // The buyer picks the amount: no member discount.
+  memberDiscount: false,
   quote: () => ({ enabled: checkerShopEnabled(), min: SPOTLIGHT_MIN(), step: SPOTLIGHT_STEP() }),
   async prepare(user, input) {
     const author = acct(input.author);

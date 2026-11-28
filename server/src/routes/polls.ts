@@ -2,7 +2,7 @@ import type { FastifyPluginAsync, FastifyReply } from 'fastify';
 import { requireAuth } from '../middleware/requireAuth.js';
 import { checkBan } from '../middleware/checkBan.js';
 import {
-  PollError, activePoll, cancelPoll, createPoll, endPoll, listRoomPolls, onPollChange, pointsBalance,
+  PollError, activePoll, assertMayTakePart, cancelPoll, createPoll, endPoll, listRoomPolls, onPollChange, pointsBalance,
   resolvePrediction, stake, toView, vote, type Poll, type PollKind,
 } from '../lib/polls.js';
 import {
@@ -14,6 +14,7 @@ import { LOGIN_POINTS, RANK_POINTS, REMIX_PER_DAY, REMIX_POINTS } from '../lib/p
 import { PointsSpendError, chainBalance, tokenInfo, tokenLive } from '../lib/pointsToken.js';
 import { ledgerStore } from '../lib/pointsLedger.js';
 import { sendSpendError, sendSpendPending } from './pointsToken.js';
+import { activeSettings } from '../lib/memberships.js';
 
 /**
  * Polls and predictions (lib/polls.ts) over HTTP, plus the live results
@@ -60,7 +61,7 @@ export function resetPollBroadcasts(): void {
 }
 
 function fail(reply: FastifyReply, err: unknown) {
-  if (err instanceof PollError) return reply.code(err.status).send({ message: err.message });
+  if (err instanceof PollError) return reply.code(err.status).send({ message: err.message, ...(err.code ? { code: err.code } : {}) });
   if (err instanceof PointsSpendError) return sendSpendError(reply, err);
   throw err;
 }
@@ -208,17 +209,25 @@ export const pollRoutes: FastifyPluginAsync = async (fastify) => {
           question: { type: 'string', maxLength: 500 },
           options: { type: 'array', maxItems: 4, items: { type: 'string', maxLength: 200 } },
           durationSec: { type: 'integer', minimum: 1, maximum: 7200 },
+          // Channel memberships: only the channel's members may vote or stake.
+          membersOnly: { type: 'boolean' },
         },
       },
     },
   }, async (request, reply) => {
     const { name } = request.params as { name: string };
-    const body = request.body as { kind?: PollKind; question: string; options: string[]; durationSec: number };
+    const body = request.body as { kind?: PollKind; question: string; options: string[]; durationSec: number; membersOnly?: boolean };
     const meta = await readRoomMeta(name);
     if (!meta) return reply.notFound('Room not found');
     if (meta.host !== request.username) return reply.forbidden('Only the host can start a poll');
+    if (body.membersOnly && !(await activeSettings(request.username).catch(() => null))?.perks.polls) {
+      return reply.code(409).send({ message: 'Turn on members-only polls in your memberships first.', code: 'perk_off' });
+    }
     try {
-      const p = createPoll(name, request.username, { kind: body.kind ?? 'poll', question: body.question, options: body.options, durationSec: body.durationSec }, streamOffset(meta));
+      const p = createPoll(name, request.username, {
+        kind: body.kind ?? 'poll', question: body.question, options: body.options, durationSec: body.durationSec,
+        ...(body.membersOnly ? { membersOnly: true } : {}),
+      }, streamOffset(meta));
       return reply.code(201).send({ poll: toView(p) });
     } catch (err) { return fail(reply, err); }
   });
@@ -234,6 +243,7 @@ export const pollRoutes: FastifyPluginAsync = async (fastify) => {
     const { name, id } = request.params as { name: string; id: string };
     const { option } = request.body as { option: number };
     try {
+      await assertMayTakePart(name, id, request.username);
       const p = vote(name, id, request.username, option);
       return reply.send({ poll: toView(p), myVote: option });
     } catch (err) { return fail(reply, err); }

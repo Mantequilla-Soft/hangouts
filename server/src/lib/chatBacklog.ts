@@ -19,7 +19,7 @@ import { getLiveDb } from './mongoDb.js';
 export interface BacklogSystem {
   /** raid: a host raiding in. The rest are points shop lines (lib/shopLive.ts):
    *  a highlighted message, a channel reward redeemed, a bounty put up or paid. */
-  kind: 'raid' | 'highlight' | 'reward' | 'bounty' | 'bountydone';
+  kind: 'raid' | 'highlight' | 'reward' | 'bounty' | 'bountydone' | 'member';
   /** The raiding host, or the viewer who paid. */
   from: string;
   viewers?: number;
@@ -29,6 +29,16 @@ export interface BacklogSystem {
   title?: string;
   /** bounty: the points on it. */
   points?: number;
+  /** member: a new member of the channel (lib/memberAlerts.ts), its badge name and months. */
+  badge?: string;
+  months?: number;
+}
+
+/** A channel member's look on their line (lib/memberships.ts). */
+export interface BacklogMember {
+  color: string;
+  badgeName: string;
+  months: number;
 }
 
 export interface BacklogMessage {
@@ -39,6 +49,8 @@ export interface BacklogMessage {
   timestamp: number;
   /** A line written by the server, not a viewer (a raid arriving). */
   system?: BacklogSystem;
+  /** The author is a member of the room's channel: their look there. */
+  member?: BacklogMember;
 }
 
 export const CHAT_BACKLOG_MAX = Math.max(20, Math.min(1000, Number(process.env.CHAT_BACKLOG_SIZE ?? 300) || 300));
@@ -199,6 +211,13 @@ export function addBacklogMessage(room: string, msg: BacklogMessage): boolean {
     text: String(msg.text).slice(0, CHAT_TEXT_MAX),
     timestamp: msg.timestamp,
     ...(msg.system ? { system: msg.system } : {}),
+    ...(msg.member ? {
+      member: {
+        color: String(msg.member.color ?? '').slice(0, 7),
+        badgeName: String(msg.member.badgeName ?? '').slice(0, 24),
+        months: Math.max(0, Math.floor(Number(msg.member.months) || 0)),
+      },
+    } : {}),
   };
   // Usually the newest; insert in order if a slow client posts late.
   const at = r.messages.findIndex((m) => m.timestamp > clean.timestamp);

@@ -4,6 +4,7 @@ import { getLiveDb } from './mongoDb.js';
 import { POINTS_START, applyPointsNow, memoryPointsStore, pointsBalance, pointsStore, setPointsStore, type PointsStore } from './points.js';
 import { registerSpendCompleter, setStakeLiveCheck, settlePrediction, spendOnChain, tokenConfigured, tokenLive } from './pointsToken.js';
 import { awardPoints } from './pointsAwards.js';
+import { isMember } from './memberships.js';
 
 // The points live in lib/points.ts now; kept here for older imports.
 export { POINTS_START, memoryPointsStore, pointsBalance, type PointsStore };
@@ -64,6 +65,8 @@ export interface Poll {
   stakes: Map<string, { option: number; amount: number }>;
   /** Its stakes are 3SP burns (already taken): resolve from those. */
   chainStakes?: boolean;
+  /** Only members of the channel (lib/memberships.ts) may vote or stake. */
+  membersOnly?: boolean;
   winner?: number;
   endedAt?: number;
 }
@@ -92,6 +95,8 @@ export interface PollView {
   endedAt?: number;
   offset: number | null;
   winner?: number;
+  /** Only the channel's members may take part. */
+  membersOnly?: boolean;
 }
 
 export function toView(p: Poll): PollView {
@@ -122,6 +127,7 @@ export function toView(p: Poll): PollView {
     ...(p.endedAt ? { endedAt: p.endedAt } : {}),
     offset: p.offset,
     ...(p.winner !== undefined ? { winner: p.winner } : {}),
+    ...(p.membersOnly ? { membersOnly: true } : {}),
   };
 }
 
@@ -197,7 +203,7 @@ export function onPollChange(fn: (p: Poll) => void): void {
 }
 
 export class PollError extends Error {
-  constructor(public status: number, message: string) { super(message); }
+  constructor(public status: number, message: string, public code?: string) { super(message); }
 }
 
 export function activePoll(room: string): Poll | null {
@@ -253,6 +259,8 @@ export interface CreatePollInput {
   question: string;
   options: string[];
   durationSec: number;
+  /** Members of the channel only (the route checks the channel offers that perk). */
+  membersOnly?: boolean;
 }
 
 export function createPoll(room: string, host: string, input: CreatePollInput, offset: number | null): Poll {
@@ -279,6 +287,7 @@ export function createPoll(room: string, host: string, input: CreatePollInput, o
     offset,
     votes: new Map(),
     stakes: new Map(),
+    ...(input.membersOnly ? { membersOnly: true } : {}),
   };
   active.set(room, p);
   perRoomCount.set(room, (perRoomCount.get(room) ?? 0) + 1);
@@ -295,6 +304,14 @@ function current(room: string, id: string): Poll {
 
 function takingPart(p: Poll): void {
   if (p.status !== 'open' || Date.now() >= p.endsAt) throw new PollError(409, 'Voting has closed.');
+}
+
+/** A members-only poll: throws 403 (code members_only) for anyone not a member of the channel. */
+export async function assertMayTakePart(room: string, id: string, user: string): Promise<void> {
+  const p = current(room, id);
+  if (!p.membersOnly || user.toLowerCase() === p.host.toLowerCase()) return;
+  if (await isMember(p.host, user).catch(() => false)) return;
+  throw new PollError(403, 'Only members of this channel can take part in this poll.', 'members_only');
 }
 
 export function vote(room: string, id: string, user: string, option: number): Poll {
@@ -323,6 +340,7 @@ export async function stake(
   const amt = Math.floor(Number(amount));
   if (!Number.isFinite(amt) || amt < 1) throw new PollError(400, 'Stake at least 1 point.');
   if (p.stakes.get(user) && p.stakes.get(user)!.option !== option) throw new PollError(409, 'You already picked the other outcome.');
+  await assertMayTakePart(room, id, user);
   if (await tokenLive()) {
     // Burn first; the stake counts once Magi confirms it ('stake' completer).
     const res = await spendOnChain(user, amt, { type: 'stake', room, poll: id, option }, { burnTx: opts.burnTx });

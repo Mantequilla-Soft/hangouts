@@ -535,7 +535,7 @@ function spendCall(purpose: SpendPurpose, amount: number): { action: string; pay
     : { action: 'burn', payload: { amount: String(amount) } };
 }
 
-function spendSignerKey(): string {
+export function spendSignerKey(): string {
   return (config.POINTS_SPEND_SIGNER_POSTING_KEY ?? '').trim();
 }
 
@@ -546,7 +546,7 @@ const signNeeded = (user: string, amount: number, purpose: SpendPurpose) => {
   );
 };
 
-async function insufficient(user: string, amount: number, onChain: number): Promise<PointsSpendError> {
+export async function insufficient(user: string, amount: number, onChain: number): Promise<PointsSpendError> {
   const unminted = await ledgerStore().unmintedTotal(user).catch(() => 0);
   let grantPending = false;
   if (onChain < amount) {

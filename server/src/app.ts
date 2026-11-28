@@ -24,6 +24,7 @@ import { pollRoutes } from './routes/polls.js';
 import { pointsTokenRoutes } from './routes/pointsToken.js';
 import { promotePointsRoutes } from './routes/promotePoints.js';
 import { pointsShopRoutes } from './routes/pointsShop.js';
+import { membershipRoutes } from './routes/memberships.js';
 import { raidRoutes } from './routes/raids.js';
 import { battleRoutes } from './routes/battles.js';
 import { captionRoutes } from './routes/captions.js';
@@ -77,6 +78,7 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
   await server.register(pointsTokenRoutes);
   await server.register(promotePointsRoutes);
   await server.register(pointsShopRoutes);
+  await server.register(membershipRoutes);
   await server.register(raidRoutes);
   await server.register(battleRoutes);
   await server.register(captionRoutes);

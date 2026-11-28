@@ -11,6 +11,7 @@ import { QUEST_POINTS, QUESTS_PER_WEEK, checkQuests, questProgress } from '../li
 import { PointsSpendError, spendStatus } from '../lib/pointsToken.js';
 import { TRANSFER_MAX, transferPoints } from '../lib/pointsTransfer.js';
 import { checkBan } from '../middleware/checkBan.js';
+import { memberPayStatus, payView } from '../lib/membershipPay.js';
 
 /** A spend that could not go through, as JSON the SDK reads: `code` says
  *  what to do (sign: the op is in `op`; insufficient: `onChain`, `unminted`). */
@@ -177,6 +178,13 @@ export const pointsTokenRoutes: FastifyPluginAsync = async (fastify) => {
     schema: { params: { type: 'object', required: ['id'], properties: { id: { type: 'string', maxLength: 64 } } } },
   }, async (request, reply) => {
     const { id } = request.params as { id: string };
+    // A membership or paid playlist paid with points (lib/membershipPay.ts).
+    if (id.startsWith('mp-')) {
+      const d = await memberPayStatus(request.username, id);
+      if (!d) return reply.code(404).send({ message: 'No such spend.' });
+      reply.header('Cache-Control', 'no-store');
+      return reply.send({ ...payView(d), balance: await pointsBalance(request.username) });
+    }
     const s = await spendStatus(request.username, id);
     if (!s) return reply.code(404).send({ message: 'No such spend.' });
     reply.header('Cache-Control', 'no-store');

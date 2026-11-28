@@ -32,8 +32,10 @@ export interface MagiApi {
   /** The outcome of a call by its Hive txid; null when Magi has not seen it. */
   tx(txid: string): Promise<MagiTx | null>;
   /** Broadcast a contract call as `user` (posting authority), signed with
-   *  `signerKey` (the user's own or an account in their posting auths). */
-  call(user: string, signerKey: string, action: string, payload: Record<string, unknown>, rcLimit: number): Promise<string>;
+   *  `signerKey` (the user's own or an account in their posting auths). The
+   *  points token unless `contractId` names another contract (the subs
+   *  contract, whose payloads are plain strings). */
+  call(user: string, signerKey: string, action: string, payload: Record<string, unknown> | string, rcLimit: number, contractId?: string): Promise<string>;
 }
 
 export const MISSING_AUTHORITY_RE = /missing required posting authority/i;
@@ -48,7 +50,7 @@ export function hiveAddress(user: string): string {
 
 /** The custom_json a contract call is (the client signs this one itself when
  *  the server may not sign for the user). */
-export function contractCallOp(user: string, action: string, payload: Record<string, unknown>, rcLimit: number) {
+export function contractCallOp(user: string, action: string, payload: Record<string, unknown> | string, rcLimit: number, contractId = tokenContract()) {
   return {
     id: 'vsc.call',
     required_auths: [] as string[],
@@ -56,10 +58,11 @@ export function contractCallOp(user: string, action: string, payload: Record<str
     json: JSON.stringify({
       net_id: config.POINTS_TOKEN_NET_ID,
       caller: hiveAddress(user),
-      contract_id: tokenContract(),
+      contract_id: contractId,
       action,
-      // A JSON string, not an object: the contract parses it itself.
-      payload: JSON.stringify(payload),
+      // A JSON string, not an object: the contract parses it itself (a plain
+      // string payload, like the subs contract's `4|monthly`, goes as is).
+      payload: typeof payload === 'string' ? payload : JSON.stringify(payload),
       rc_limit: rcLimit,
       intents: [],
     }),
@@ -152,8 +155,8 @@ export const magiGraphql: MagiApi = {
     };
   },
 
-  async call(user, signerKey, action, payload, rcLimit) {
-    const op = contractCallOp(user, action, payload, rcLimit);
+  async call(user, signerKey, action, payload, rcLimit, contractId) {
+    const op = contractCallOp(user, action, payload, rcLimit, contractId || tokenContract());
     const res = await hiveClient.broadcast.json(op, PrivateKey.fromString(signerKey));
     return res.id;
   },

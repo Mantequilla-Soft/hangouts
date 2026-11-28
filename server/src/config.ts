@@ -64,6 +64,13 @@ const envSchema = z.object({
   POINTS_SPEND_SIGNER_POSTING_KEY: z.string().default(''),
   // Minutes between new mint batches (the minter pays Magi RC per row).
   POINTS_MINT_INTERVAL_MIN: z.coerce.number().int().min(1).default(60),
+  // Channel memberships (lib/memberships.ts): the checker that answers
+  // /memberships/* (looks, check, settings, events). Empty = off: no member
+  // data, chat, polls and the shop behave as before.
+  MEMBERSHIPS_API_URL: z.string().default(''),
+  // The Okinoko subs contract on Magi: joining a channel or buying a paid
+  // playlist with points pays its offer there (lib/membershipPay.ts).
+  SUBS_CONTRACT_ID: z.string().default(''),
   // Shared secret for POST /points/awards (the checker sends leaderboard and
   // remix awards). Empty = the endpoint is off.
   POINTS_AWARD_SECRET: z.string().default(''),

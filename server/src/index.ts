@@ -13,6 +13,8 @@ import { flushPoints, startPointsSampler, sweepPoints } from './lib/points.js';
 import { setPointsLogWriter } from './lib/pointsLedger.js';
 import { hivePointsLogWriter } from './lib/pointsChain.js';
 import { startPointsToken } from './lib/pointsToken.js';
+import { startMemberPays } from './lib/membershipPay.js';
+import { startMemberAlerts } from './lib/memberAlerts.js';
 import { sweepShop } from './lib/pointsShop.js';
 import { sweepShopRooms } from './lib/shopLive.js';
 
@@ -33,6 +35,10 @@ if (!pointsWriter) server.log.warn('[Points] no POINTS_LOG_POSTING_KEY: movement
 startPointsSampler();
 // 3SP on Magi: the mint queue and the spend follower (off without a contract).
 startPointsToken((msg) => server.log.info(msg));
+// Channel memberships: payments with points followed every 10 s, new
+// members announced in their channel's live rooms (both off when unset).
+startMemberPays();
+startMemberAlerts((msg) => server.log.warn(msg));
 
 // Points shop: held orders nobody decided on come back, and the spotlight
 // auction closes when its week starts. Every minute.
