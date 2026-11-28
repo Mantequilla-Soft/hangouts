@@ -11,7 +11,8 @@ import { QUEST_POINTS, QUESTS_PER_WEEK, checkQuests, questProgress } from '../li
 import { PointsSpendError, spendStatus } from '../lib/pointsToken.js';
 import { TRANSFER_MAX, transferPoints } from '../lib/pointsTransfer.js';
 import { checkBan } from '../middleware/checkBan.js';
-import { memberPayStatus, payView } from '../lib/membershipPay.js';
+import { memberPayStatus, payView, subsContract } from '../lib/membershipPay.js';
+import { membershipsEnabled } from '../lib/memberships.js';
 
 /** A spend that could not go through, as JSON the SDK reads: `code` says
  *  what to do (sign: the op is in `op`; insufficient: `onChain`, `unminted`). */
@@ -98,6 +99,9 @@ export const pointsTokenRoutes: FastifyPluginAsync = async (fastify) => {
       quests: { points: QUEST_POINTS, perWeek: QUESTS_PER_WEEK },
       // Points can be sent to other accounts (POST /points/transfer).
       transfer: { min: 1, max: TRANSFER_MAX },
+      // Channel memberships are on here (joining, paid playlists and posts
+      // with points; creators earn from their members).
+      memberships: membershipsEnabled() && !!subsContract(),
     });
   });
 

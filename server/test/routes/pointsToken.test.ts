@@ -200,7 +200,24 @@ describe('GET /points/awards/config', () => {
         streak: { amounts: { 7: 20, 30: 100 } }, reach: { amount: 100, minViewers: 20 }, quest: 300, pwa: 50,
       },
       transfer: { min: 1, max: 10_000_000 },
+      memberships: false,
     });
+  });
+
+  it('memberships: true only with both MEMBERSHIPS_API_URL and SUBS_CONTRACT_ID', async () => {
+    const c = config as { MEMBERSHIPS_API_URL: string; SUBS_CONTRACT_ID: string };
+    const flag = async () => (await app.inject({ method: 'GET', url: '/points/awards/config' })).json().memberships;
+    try {
+      c.MEMBERSHIPS_API_URL = 'https://checker.test';
+      expect(await flag()).toBe(false);
+      c.SUBS_CONTRACT_ID = 'vsc1subs';
+      expect(await flag()).toBe(true);
+      c.MEMBERSHIPS_API_URL = '';
+      expect(await flag()).toBe(false);
+    } finally {
+      c.MEMBERSHIPS_API_URL = '';
+      c.SUBS_CONTRACT_ID = '';
+    }
   });
 });
 
