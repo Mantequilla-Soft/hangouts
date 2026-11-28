@@ -91,28 +91,33 @@ describe('a live spend', () => {
     expect(waiting.items.size).toBe(0);
   });
 
-  it('a checker without the raw status route: asked through complete (409 not_paid until paid)', async () => {
-    checker.on('POST /points/internal/spend', () => ({ status: 202, body: { pending: true, spendId: 'sp-q' } }));
-    checker.on('GET /points/internal/spends/:id', () => ({ status: 404, body: { message: 'Cannot GET' } }));
-    let paid = false;
-    checker.on('POST /points/internal/complete', () => (paid
-      ? { body: { completed: true, spendId: 'sp-q' } }
-      : { status: 409, body: { message: 'That spend is not paid.', code: 'not_paid', status: 'sent' } }));
-    await liveSpend(input, 'test-ok', { what: 'probe' });
+  it('complete is called only after the effect played; a paid spend whose effect fails is refunded, never completed', async () => {
+    checker.on('POST /points/internal/spend', () => ({ status: 202, body: { pending: true, spendId: 'sp-e' } }));
+    checker.on('GET /points/internal/spends/:id', (c) => ({ body: { id: c.params.id, status: 'ok', user: 'fan', amount: 2500, type: 'boost', completed: false } }));
+    await liveSpend(input, 'test-fail', {});
     await followSpends();
-    expect(played).toEqual([]);
-    paid = true;
-    await followSpends();
-    expect(played).toHaveLength(1);
+    expect(checker.callsTo('POST /points/internal/complete')).toHaveLength(0);
+    expect(checker.callsTo('POST /points/internal/refund')[0].body).toEqual({ spendId: 'sp-e', reason: 'The stream is gone.' });
     expect(waiting.items.size).toBe(0);
   });
 
-  it('a spend the checker does not know (yet): it keeps waiting', async () => {
+  it('a paid spend completed already (before a restart): its effect does not play twice', async () => {
+    checker.on('POST /points/internal/spend', () => ({ status: 202, body: { pending: true, spendId: 'sp-c' } }));
+    checker.on('GET /points/internal/spends/:id', (c) => ({ body: { id: c.params.id, status: 'ok', user: 'fan', completed: true } }));
+    await liveSpend(input, 'test-ok', {});
+    await followSpends();
+    expect(played).toEqual([]);
+    expect(checker.callsTo('POST /points/internal/complete')).toHaveLength(0);
+    expect(waiting.items.size).toBe(0);
+  });
+
+  it('a spend the checker does not know (yet), or a wrong user (404): it keeps waiting, nothing completed', async () => {
     checker.on('POST /points/internal/spend', () => ({ status: 202, body: { pending: true, spendId: 'sp-n' } }));
     checker.on('GET /points/internal/spends/:id', () => ({ status: 404, body: { message: 'No such spend.', code: 'not_found' } }));
     await liveSpend(input, 'test-ok', {});
     await followSpends();
     expect(checker.callsTo('POST /points/internal/complete')).toHaveLength(0);
+    expect(checker.callsTo('GET /points/internal/spends/:id')[0].query.get('user')).toBe('fan');
     expect(waiting.items.size).toBe(1);
   });
 });

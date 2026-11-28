@@ -68,7 +68,7 @@ export function fakeChecker(): FakeChecker {
     .on('POST /points/internal/spend', () => ({ status: 201, body: { spendId: `sp-${++spendSeq}`, balance: 5000, status: 'ok' } }))
     .on('POST /points/internal/refund', (c) => ({ body: { refunded: true, spendId: c.body.spendId, balance: 5000 } }))
     .on('POST /points/internal/complete', (c) => ({ body: { completed: true, spendId: c.body.spendId } }))
-    .on('GET /points/internal/spends/:id', (c) => ({ body: { id: c.params.id, status: 'ok', user: c.query.get('user') } }))
+    .on('GET /points/internal/spends/:id', (c) => ({ body: { id: c.params.id, status: 'ok', user: c.query.get('user'), amount: 1, type: 'boost', completed: false } }))
     .on('POST /points/internal/settle', () => ({ body: { payouts: {} } }))
     .on('POST /points/internal/polls-live', () => ({ body: { ok: true } }))
     .on('GET /points/internal/balance', (c) => ({ body: { user: c.query.get('user'), balance: 5000 } }))

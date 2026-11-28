@@ -440,30 +440,25 @@ export async function refundSpend(spendId: string, reason: string): Promise<bool
   } catch { return false; }
 }
 
-export interface SpendState { status: string; message?: string }
+export interface SpendState { status: string; completed?: boolean; message?: string }
 
 /**
  * A live spend's own status on the checker (sent, ok, failed, refunded,
- * unknown), or null when it cannot say. The owner's GET /points/spends/:id
- * reads `sent` for a paid live spend until it is completed, so this asks
- * GET /points/internal/spends/:id. A checker without that route is asked
- * through POST /points/internal/complete instead: 200 = paid (and marked
- * complete: the effect follows at once, a failure is refunded), 409
- * `not_paid` carries the status.
+ * unknown, as stored), or null when it cannot say (404: no such spend of
+ * this user, or no answer). The owner's GET /points/spends/:id reads `sent`
+ * for a paid live spend until it is completed, so this asks the internal
+ * route. `completed`: the effect was reported played already.
  */
 export async function spendState(spendId: string, user: string): Promise<SpendState | null> {
-  const id = encodeURIComponent(spendId);
-  const raw = await pointsCall(`/points/internal/spends/${id}?user=${encodeURIComponent(user.toLowerCase())}`, { user });
-  const rb = obj(raw.body);
-  if (raw.status === 200 && typeof rb.status === 'string') {
-    return { status: rb.status, ...(typeof rb.message === 'string' ? { message: rb.message } : {}) };
-  }
-  if (raw.status !== 404 || rb.code === 'not_found') return null;
-  const probe = await pointsCall('/points/internal/complete', { body: { spendId, result: null }, user });
-  const pb = obj(probe.body);
-  if (probe.status === 200) return { status: 'ok' };
-  if (probe.status === 409 && typeof pb.status === 'string') return { status: pb.status };
-  return null;
+  const u = user.toLowerCase();
+  const res = await pointsCall(`/points/internal/spends/${encodeURIComponent(spendId)}?user=${encodeURIComponent(u)}`, { user: u });
+  const b = obj(res.body);
+  if (res.status !== 200 || typeof b.status !== 'string') return null;
+  return {
+    status: b.status,
+    ...(b.completed === true ? { completed: true } : {}),
+    ...(typeof b.message === 'string' ? { message: b.message } : {}),
+  };
 }
 
 /** A prediction ended: winners split the pot of its stakes; `null` gives every stake back. */

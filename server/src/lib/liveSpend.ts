@@ -175,7 +175,8 @@ export async function followSpends(now = Date.now()): Promise<void> {
     if (s.status === 'ok') {
       // Gone from the queue first: one effect per spend, whatever follows.
       await drop();
-      await finish(w.spendId, w.user, w.amount, w.effect, w.payload).catch(() => undefined);
+      // Completed already (the effect played before a restart): not twice.
+      if (!s.completed) await finish(w.spendId, w.user, w.amount, w.effect, w.payload).catch(() => undefined);
     } else if (s.status === 'failed' || s.status === 'refunded' || s.status === 'unknown') {
       await drop();
     }
