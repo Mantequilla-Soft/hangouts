@@ -15,7 +15,7 @@ import { chatOverlayKey, parseChatOverlayKey } from '../lib/streamSecrets.js';
 import { createDockToken } from '../lib/session.js';
 import { findLiveRoomForHost } from '../lib/chatOverlay.js';
 import { isTemplateBusy, getHeadlessStatus, getLastHeadlessEnd, streamCapMs } from '../lib/headlessStreams.js';
-import { streamExtraMs } from '../lib/shopLive.js';
+import { streamExtraMs } from '../lib/liveShop.js';
 
 /**
  * Stream templates (owner-scoped CRUD) + the owner's streaming secret.

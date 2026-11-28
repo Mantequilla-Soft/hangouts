@@ -37,7 +37,7 @@ export interface BoostAlertSettings {
   tts?: boolean;
   /** Only read boosts worth at least this much (HBD). */
   ttsMinHbd?: number;
-  /** Read-aloud messages viewers pay for with points (lib/shopLive.ts); off only when false. */
+  /** Read-aloud messages viewers pay for with points (the checker's points shop, lib/liveShop.ts); off only when false. */
   readAloud?: boolean;
 }
 

@@ -9,10 +9,10 @@ import { config } from '../config.js';
  *             on their chat lines (wins over a bought cosmetic colour there)
  *   chat      the host can make the chat members-only (lib routes/chat.ts)
  *   polls     a poll can be members-only (lib/polls.ts)
- *   emotes    the channel's sticker set is members-only when its creator
- *             turned member emotes on (lib/shopLive.ts)
- *   discount  the channel's points shop items cost shopDiscountPct less
- *   alert     a new member shows in the live room (pollMembershipEvents)
+ *   alert     a new member shows in the live room (lib/memberAlerts.ts)
+ *
+ * Member emotes, the shop discount and paying with points are the checker's
+ * own (its points shop and memberships).
  *
  * Off (no member data at all, everything behaves as before) while
  * MEMBERSHIPS_API_URL is empty. Answers are cached a minute; a checker that
@@ -23,12 +23,6 @@ export interface MemberLook {
   color: string;
   badgeName: string;
   months: number;
-}
-
-export interface MemberCheck extends MemberLook {
-  member: boolean;
-  since: string | null;
-  paidUntil: string | null;
 }
 
 export interface MembershipPerks {
@@ -232,140 +226,10 @@ export async function memberLook(channel: string, user: string, now = Date.now()
   return (await memberLooks(channel, [user], now)).get(acct(user)) ?? null;
 }
 
-/**
- * The checker's full answer for one account, never cached: used before
- * taking points for something only members may buy (a paid playlist).
- */
-export async function membershipCheck(channel: string, user: string): Promise<MemberCheck | null> {
-  const c = acct(channel);
-  const u = acct(user);
-  if (!membershipsEnabled() || !ACCOUNT_RE.test(c) || !ACCOUNT_RE.test(u)) return null;
-  const body = await getJson(`/memberships/check?channel=${encodeURIComponent(c)}&user=${encodeURIComponent(u)}`) as Record<string, unknown> | null;
-  if (!body) return null;
-  const look = parseLook(body) ?? { color: '', badgeName: '', months: 0 };
-  const member = body.member === true;
-  put(looks, lookKey(c, u), member ? look : null, Date.now());
-  return {
-    ...look, member,
-    since: typeof body.since === 'string' ? body.since : null,
-    paidUntil: typeof body.paidUntil === 'string' ? body.paidUntil : null,
-  };
-}
-
 /** True when `user` is a member of `channel` (cached a minute). */
 export async function isMember(channel: string, user: string | null | undefined, now = Date.now()): Promise<boolean> {
   if (!user) return false;
   return !!(await memberLook(channel, user, now));
-}
-
-/** How much less `user` pays for `channel`'s shop items (0 for non-members). */
-export async function memberDiscountPct(channel: string, user: string, now = Date.now()): Promise<number> {
-  const c = acct(channel);
-  const u = acct(user);
-  if (!c || !u || c === u) return 0;
-  const s = await activeSettings(c, now);
-  if (!s || s.shopDiscountPct <= 0) return 0;
-  return (await isMember(c, u, now)) ? s.shopDiscountPct : 0;
-}
-
-/** The member price: `pct` off, rounded down, never below 1. */
-export function discounted(price: number, pct: number): number {
-  const p = Math.floor(price);
-  if (!(pct > 0)) return p;
-  return Math.max(1, Math.floor((p * (100 - Math.min(50, pct))) / 100));
-}
-
-/** True when `channel`'s sticker set is for its members only (member emotes on). */
-export async function emotesMembersOnly(channel: string, now = Date.now()): Promise<boolean> {
-  return !!(await activeSettings(channel, now))?.perks.emotes;
-}
-
-/**
- * A paid playlist of `channel` that is for sale (the checker lists them with
- * the channel's settings, `paidPlaylists`). Uncached: read before paying.
- */
-export async function paidPlaylist(channel: string, playlistId: string): Promise<PaidPlaylist | null> {
-  const c = acct(channel);
-  const id = String(playlistId ?? '').trim();
-  if (!membershipsEnabled() || !ACCOUNT_RE.test(c) || !id) return null;
-  const s = parseSettings(c, await getJson(`/memberships/${encodeURIComponent(c)}`));
-  if (s) put(settingsCache, c, s, Date.now());
-  return s?.paidPlaylists.find((p) => p.playlistId === id) ?? null;
-}
-
-/** A members-only post its author sells once (spec section 6). */
-export interface PaidPost { author: string; permlink: string; videoId: string; offerId: number; asset: string; price: number }
-
-/**
- * The one-time price of a post (GET /memberships/posts/:author/:permlink):
- * null when it is not for sale (`oneTime: false`, 404, or memberships off).
- * Uncached: read before paying.
- */
-export async function paidPost(author: string, permlink: string): Promise<PaidPost | null> {
-  const a = acct(author);
-  const p = String(permlink ?? '').trim();
-  if (!membershipsEnabled() || !ACCOUNT_RE.test(a) || !/^[a-z0-9-]{1,255}$/.test(p)) return null;
-  const raw = await getJson(`/memberships/posts/${encodeURIComponent(a)}/${encodeURIComponent(p)}`) as Record<string, unknown> | null;
-  if (!raw || raw.oneTime !== true) return null;
-  const price = Number(raw.price);
-  const offerId = Number(raw.offerId);
-  if (!Number.isInteger(offerId) || offerId < 0 || !Number.isFinite(price) || price <= 0 || typeof raw.asset !== 'string') return null;
-  return {
-    author: a, permlink: typeof raw.permlink === 'string' && raw.permlink ? raw.permlink : p,
-    videoId: typeof raw.videoId === 'string' ? raw.videoId : '', offerId, asset: raw.asset, price,
-  };
-}
-
-export interface Purchases {
-  posts: Array<{ videoId: string; author: string; permlink: string | null; channel: string }>;
-  playlists: Array<{ playlistId: string; channel: string }>;
-}
-
-/**
- * What `user` bought once from `channel` (GET /memberships/purchases), so a
- * second payment for the same post or playlist is refused. Uncached. Throws
- * when the checker cannot answer (the caller does not take points then).
- */
-export async function purchases(user: string, channel: string): Promise<Purchases> {
-  const u = acct(user);
-  const c = acct(channel);
-  if (!membershipsEnabled() || !ACCOUNT_RE.test(u) || !ACCOUNT_RE.test(c)) return { posts: [], playlists: [] };
-  const raw = await getJson(`/memberships/purchases?user=${encodeURIComponent(u)}&channel=${encodeURIComponent(c)}`) as Record<string, unknown> | null;
-  const posts = (Array.isArray(raw?.posts) ? raw.posts : []).flatMap((x) => {
-    const p = x as Record<string, unknown> | null;
-    return p ? [{
-      videoId: typeof p.videoId === 'string' ? p.videoId : '', author: acct(p.author),
-      permlink: typeof p.permlink === 'string' ? p.permlink : null, channel: acct(p.channel),
-    }] : [];
-  });
-  const playlists = (Array.isArray(raw?.playlists) ? raw.playlists : []).flatMap((x) => {
-    const p = x as Record<string, unknown> | null;
-    return p && typeof p.playlistId === 'string' ? [{ playlistId: p.playlistId, channel: acct(p.channel) }] : [];
-  });
-  return { posts, playlists };
-}
-
-export interface ListedChannel { channel: string; offers: Array<{ offerId: number; asset: string }> }
-
-/**
- * The channels with memberships on and their subscription offers (GET
- * /memberships/channels), for the collect keeper. As the creators entered
- * them: the provider is not checked there. 404 (off): none.
- */
-export async function membershipChannels(): Promise<ListedChannel[]> {
-  if (!membershipsEnabled()) return [];
-  const raw = await getJson('/memberships/channels') as { channels?: unknown } | null;
-  return (Array.isArray(raw?.channels) ? raw.channels : []).flatMap((x): ListedChannel[] => {
-    const r = x as Record<string, unknown> | null;
-    const channel = acct(r?.channel);
-    if (!ACCOUNT_RE.test(channel)) return [];
-    const offers = (Array.isArray(r?.offers) ? r.offers : []).flatMap((o) => {
-      const v = o as Record<string, unknown> | null;
-      const offerId = Number(v?.offerId);
-      return v && Number.isInteger(offerId) && offerId > 0 && typeof v.asset === 'string' ? [{ offerId, asset: v.asset }] : [];
-    });
-    return [{ channel, offers }];
-  });
 }
 
 // ── new members (the live alert) ──────────────────────────────────────────

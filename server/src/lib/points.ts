@@ -1,14 +1,14 @@
-import type { Collection } from 'mongodb';
 import { ParticipantInfo_Kind } from '@livekit/protocol';
-import { getLiveDb } from './mongoDb.js';
-import { ledgerStore, logPendingToChain, newRow, type LedgerRow, type PointsKind } from './pointsLedger.js';
-import { pointsMultiplier } from './pointsEvents.js';
+import { flushOutbox, queueEarn, type EarnRow } from './pointsClient.js';
 
 /**
- * Channel points: ONE balance per Hive account across every stream (not per
- * channel). Not money: they cannot be bought, sold or paid out.
+ * Channel points, the live side. The points themselves (balances, the ledger,
+ * the 3SP token, awards, the shop) are the checker's (its services/points):
+ * this file counts what happens in live rooms and sends it there as earn rows
+ * (lib/pointsClient.ts, POST /points/internal/earn). ONE balance per Hive
+ * account across every stream. Not money.
  *
- * Earned (the server counts it, clients never claim points):
+ * Counted here (the server counts it, clients never claim points):
  *   watching    10 a minute, everyone signed in and connected to a live stream
  *               (WebRTC or HLS), once per account however many tabs
  *   chat        1 per word, at most 20 a message and 50 a minute
@@ -16,37 +16,13 @@ import { pointsMultiplier } from './pointsEvents.js';
  *   raid        500 to the raider, battle 500 to both hosts when it runs its
  *               full time; once an hour for the same two streamers
  *   boosting    100 plus 100 per HBD of value, at most 2,000 a boost
- *   awards      signing in, streaks, watching to the end, firsts, quests and
- *               the rest of the ways to earn, each under an id that pays once
- *               (lib/pointsAwards.ts)
- * Earnings pay x2 inside a double-points window (lib/pointsEvents.ts).
- * Spent:
- *   predictions (stakes, lib/polls.ts) and points boosts (POINTS_BOOST_MIN and up)
- *
- * A balance nobody touched for POINTS_TTL_DAYS (90, a quarter) starts again at
- * POINTS_START: come back, or stream, to keep it. The reset is a movement of
- * its own (kind `expire`), in the history and on the chain like any other.
- *
- * Every movement is also a ledger row and, batched, a custom_json on Hive
- * (lib/pointsLedger.ts), so balances can be rebuilt from the chain.
- *
- * With POINTS_TOKEN_CONTRACT the points are also the 3SP token on Magi
- * (lib/pointsToken.ts): earnings are minted, spends burn on chain first, and
- * nothing expires.
+ * The checker applies the daily caps (POINTS_WATCH_PER_DAY,
+ * POINTS_STREAM_PER_DAY, counted on the base points) and double points.
+ * Spending (points boosts, predictions, the live shop) is lib/liveSpend.ts.
  */
-
-export const POINTS_START = Math.max(1, Number(process.env.POINTS_START ?? 1000) || 1000);
-export const POINTS_TTL_DAYS = Math.max(1, Number(process.env.POINTS_TTL_DAYS ?? 90) || 90);
-const POINTS_TTL_MS = POINTS_TTL_DAYS * 24 * 60 * 60 * 1000;
 
 export const WATCH_POINTS_PER_MIN = 10;
 export const STREAM_POINTS_PER_MIN = 100;
-/** Watching and streaming stop paying for the day at these (an hour at the
- *  full rate), so a tab left open or a second account watching your own stream
- *  cannot farm points all day (owner 2026-11-28). A double-points window
- *  doubles what is paid, the cap counts the minutes' base points. */
-export const WATCH_POINTS_PER_DAY = Math.max(0, Number(process.env.POINTS_WATCH_PER_DAY ?? 1200) || 0);
-export const STREAM_POINTS_PER_DAY = Math.max(0, Number(process.env.POINTS_STREAM_PER_DAY ?? 6000) || 0);
 export const CHAT_POINTS_PER_MESSAGE_MAX = 20;
 export const CHAT_POINTS_PER_MIN_MAX = 50;
 export const RAID_POINTS = 500;
@@ -87,248 +63,41 @@ export function chatWords(text: string): number {
   return Math.min(CHAT_POINTS_PER_MESSAGE_MAX, words);
 }
 
-// ── store ─────────────────────────────────────────────────────────────────
+// ── awards ────────────────────────────────────────────────────────────────
 
-export interface PointsStore {
-  get(user: string): Promise<number>;
-  /** The balance and when it expires (null: no row yet, or no Mongo). */
-  details(user: string): Promise<{ balance: number; expiresAt: Date | null }>;
-  /** Add `delta` to each user's balance (starting from POINTS_START, never below 0). */
-  apply(deltas: Map<string, number>): Promise<void>;
-  /** Take `amount` if the balance covers it: the balance left, or null. */
-  spend(user: string, amount: number): Promise<number | null>;
-  /** Remove balances untouched since their expiry, at most `limit`: who, and
-   *  what they had. */
-  expire(now: number, limit: number): Promise<Array<{ user: string; balance: number }>>;
-}
+/** A one-off award (lib/pointsStreamAwards.ts, raids, clips, poll votes,
+ *  scheduled starts): its id pays ONCE on the checker, which decides the
+ *  amount and the limits from the kind (its services/points/awards.js). */
+export interface AwardInput { id: string; user: string; kind: string; ref?: string; units?: number }
 
-interface PointsDoc { user: string; balance: number; updatedAt: Date; expiresAt: Date }
+export const utcDay = (at: number) => new Date(at).toISOString().slice(0, 10);
 
-let col: Collection<PointsDoc> | null = null;
-
-async function collection(): Promise<Collection<PointsDoc> | null> {
-  if (col) return col;
-  const db = await getLiveDb();
-  if (!db) return null;
-  // `points`, not the old per-channel `stream-points` (whose rows expire on
-  // their own TTL). No TTL here: an expiry is a logged movement (expirePoints).
-  const c = db.collection<PointsDoc>('points');
-  await c.createIndex({ user: 1 }, { unique: true }).catch(() => undefined);
-  await c.createIndex({ expiresAt: 1 }).catch(() => undefined);
-  col = c;
-  return c;
-}
-
-/** In memory: tests, and a server with no Mongo configured. */
-export function memoryPointsStore(): PointsStore & { balances: Map<string, number>; expires: Map<string, number> } {
-  const balances = new Map<string, number>();
-  const expires = new Map<string, number>();
-  const touch = (user: string) => expires.set(user, Date.now() + POINTS_TTL_MS);
-  return {
-    balances,
-    expires,
-    async get(user) { return balances.get(user) ?? POINTS_START; },
-    async details(user) {
-      const at = expires.get(user);
-      return { balance: balances.get(user) ?? POINTS_START, expiresAt: balances.has(user) && at ? new Date(at) : null };
-    },
-    async apply(deltas) {
-      for (const [user, d] of deltas) {
-        balances.set(user, Math.max(0, (balances.get(user) ?? POINTS_START) + d));
-        touch(user);
-      }
-    },
-    async spend(user, amount) {
-      const cur = balances.get(user) ?? POINTS_START;
-      touch(user);
-      if (cur < amount) return null;
-      balances.set(user, cur - amount);
-      return cur - amount;
-    },
-    async expire(now, limit) {
-      const out: Array<{ user: string; balance: number }> = [];
-      for (const [user, at] of expires) {
-        if (out.length >= limit) break;
-        if (at > now || !balances.has(user)) continue;
-        out.push({ user, balance: balances.get(user)! });
-        balances.delete(user);
-        expires.delete(user);
-      }
-      return out;
-    },
-  };
-}
-
-const mongoStore: PointsStore = {
-  async get(user) {
-    const c = await collection();
-    if (!c) return fallback.get(user);
-    const doc = await c.findOne({ user }, { projection: { balance: 1 } });
-    return doc ? doc.balance : POINTS_START;
-  },
-  async details(user) {
-    const c = await collection();
-    if (!c) return fallback.details(user);
-    const doc = await c.findOne({ user }, { projection: { balance: 1, expiresAt: 1 } });
-    return doc ? { balance: doc.balance, expiresAt: doc.expiresAt ?? null } : { balance: POINTS_START, expiresAt: null };
-  },
-  async apply(deltas) {
-    const c = await collection();
-    if (!c) return fallback.apply(deltas);
-    if (deltas.size === 0) return;
-    const now = new Date();
-    const expiresAt = new Date(now.getTime() + POINTS_TTL_MS);
-    // One bulk write. The pipeline update starts an account without a row at
-    // POINTS_START and never lets a balance go below zero.
-    await c.bulkWrite([...deltas].map(([user, delta]) => ({
-      updateOne: {
-        filter: { user },
-        update: [{
-          $set: {
-            user, updatedAt: now, expiresAt,
-            balance: { $max: [0, { $add: [{ $ifNull: ['$balance', POINTS_START] }, delta] }] },
-          },
-        }],
-        upsert: true,
-      },
-    })), { ordered: false });
-  },
-  async spend(user, amount) {
-    const c = await collection();
-    if (!c) return fallback.spend(user, amount);
-    const now = new Date();
-    // One atomic step, so two quick taps cannot both spend the same points:
-    // take it only when the balance covers it, and read what it was before.
-    const before = await c.findOneAndUpdate({ user }, [{
-      $set: {
-        user, updatedAt: now, expiresAt: new Date(now.getTime() + POINTS_TTL_MS),
-        balance: {
-          $let: {
-            vars: { cur: { $ifNull: ['$balance', POINTS_START] } },
-            in: { $cond: [{ $gte: ['$$cur', amount] }, { $subtract: ['$$cur', amount] }, '$$cur'] },
-          },
-        },
-      },
-    }], { upsert: true, returnDocument: 'before', projection: { balance: 1 } });
-    const had = before?.balance ?? POINTS_START;
-    return had >= amount ? had - amount : null;
-  },
-  async expire(now, limit) {
-    const c = await collection();
-    if (!c) return fallback.expire(now, limit);
-    const cutoff = new Date(now);
-    const due = await c.find({ expiresAt: { $lte: cutoff } }, { projection: { user: 1 } }).limit(limit).toArray();
-    const out: Array<{ user: string; balance: number }> = [];
-    for (const { user } of due) {
-      // Only if still untouched: an earning a moment ago moved its expiry on.
-      const gone = await c.findOneAndDelete({ user, expiresAt: { $lte: cutoff } }, { projection: { balance: 1 } });
-      if (gone) out.push({ user, balance: gone.balance });
-    }
-    return out;
-  },
-};
-
-const fallback = memoryPointsStore();
-let store: PointsStore = mongoStore;
-
-/** Tests swap the store. */
-export function setPointsStore(next: PointsStore): void {
-  store = next;
-}
-
-export function pointsStore(): PointsStore {
-  return store;
-}
-
-/** For the wallet: the balance and when it expires (public, like a profile stat). */
-export async function pointsDetails(user: string): Promise<{ balance: number; expiresAt: Date | null }> {
-  const d = await store.details(user.toLowerCase());
-  return expiryOff() ? { ...d, expiresAt: null } : d;
-}
-
-export function pointsBalance(user: string): Promise<number> {
-  return store.get(user.toLowerCase());
-}
-
-/** A user's points history for the wallet, newest first. */
-export function pointsHistory(user: string, limit: number, before?: number): Promise<LedgerRow[]> {
-  return ledgerStore().history(user.toLowerCase(), limit, before);
-}
-
-/** Spend points (a points boost for `ref`, the stream). The balance left, or
- *  null when too few. The movement goes into the ledger right away. */
-export async function spendPoints(user: string, amount: number, ref?: string): Promise<number | null> {
-  const u = user.toLowerCase();
-  const left = await store.spend(u, amount);
-  if (left !== null) await ledgerStore().insert([newRow(u, -amount, 'spend', Date.now(), ref)]).catch(() => undefined);
-  return left;
-}
-
-/** Move points now, with their ledger rows (a prediction's payouts, a refund,
- *  an award). An award is an earning, so it pays x2 inside a double-points
- *  window; payouts and refunds never do. What was applied. */
-export async function applyPointsNow(
-  deltas: Map<string, number>, kind: PointsKind, ref?: string, at = Date.now(),
-): Promise<Map<string, number>> {
-  if (deltas.size === 0) return deltas;
-  const x = pointsMultiplier(kind, at);
-  const applied = x === 1 ? deltas : new Map([...deltas].map(([u, d]) => [u, d > 0 ? d * x : d]));
-  await store.apply(applied);
-  await ledgerStore().insert([...applied].map(([u, d]) => newRow(u, d, kind, at, ref))).catch(() => undefined);
-  return applied;
-}
-
-// Earnings wait here and are paid out with the next batch (POINTS_BATCH_MIN):
-// one balance write and one ledger row per account and kind, then logged to
-// the chain. A restart loses at most one batch of earnings, never a spend.
-const pending = new Map<string, { user: string; kind: PointsKind; ref?: string; delta: number }>();
-
-function earn(user: string, delta: number, kind: PointsKind, ref?: string, at = Date.now()): void {
-  if (delta === 0) return;
-  // Counted when earned, so a batch paid after a window closes still pays x2.
-  delta *= pointsMultiplier(kind, at);
-  const k = `${user}|${kind}|${ref ?? ''}`;
-  const cur = pending.get(k);
-  if (cur) cur.delta += delta;
-  else pending.set(k, { user, kind, ...(ref ? { ref } : {}), delta });
-}
-
-let expiryOff: () => boolean = () => false;
-/** lib/pointsToken.ts: no expiry while points are a token. */
-export function setPointsExpiryOff(fn: () => boolean): void { expiryOff = fn; }
-export function pointsExpire(): boolean { return !expiryOff(); }
-
-/**
- * Reset the balances untouched for POINTS_TTL_DAYS to POINTS_START, each as an
- * `expire` movement (delta: what it takes to get back to the start), so the
- * wallet history and the chain both show it. A balance already at the start
- * just goes, with nothing to log.
- */
-export async function expirePoints(now = Date.now(), limit = 500): Promise<number> {
-  if (expiryOff()) return 0;
-  const gone = await store.expire(now, limit);
-  const rows = gone.filter((g) => g.balance !== POINTS_START).map((g) => newRow(g.user, POINTS_START - g.balance, 'expire', now));
-  if (rows.length) await ledgerStore().insert(rows);
-  return gone.length;
-}
-
-/** Pay out the waiting earnings, then log what is not on the chain yet
- *  (`chain: false` on shutdown, when there is no time to wait for Hive). */
-export async function flushPoints(now = Date.now(), { chain = true }: { chain?: boolean } = {}): Promise<void> {
-  if (pending.size > 0) {
-    const batch = [...pending.values()];
-    pending.clear();
-    const deltas = new Map<string, number>();
-    for (const e of batch) deltas.set(e.user, (deltas.get(e.user) ?? 0) + e.delta);
-    try {
-      await store.apply(deltas);
-      await ledgerStore().insert(batch.map((e) => newRow(e.user, e.delta, e.kind, now, e.ref)));
-    } catch { /* this batch's earnings are lost: points never break a stream */ }
+/** Send awards now (through the outbox: a checker that is down gets them later). */
+export async function sendAwards(awards: AwardInput[], now = Date.now()): Promise<void> {
+  const rows: EarnRow[] = [];
+  for (const a of awards) {
+    const user = pointsAccount(a.user);
+    if (user && a.id) rows.push({ ...a, user, at: now });
   }
-  if (chain) {
-    await expirePoints(now).catch(() => 0);
-    await logPendingToChain().catch(() => 0);
-  }
+  await queueEarn(rows);
+}
+
+/** A scheduled event pays its host when it starts within this of its time... */
+export const PREMHELD_WINDOW_MS = 15 * 60 * 1000;
+/** ...and was scheduled at least this far ahead (not "schedule now, start now"). */
+export const PREMHELD_LEAD_MS = 60 * 60 * 1000;
+
+/** The host started a scheduled event (POST /events/:id/start): `premheld`
+ *  when on time. True when the award was sent (the checker still decides). */
+export async function awardScheduledStart(
+  ev: { id: string; hostUsername: string; scheduledAt: string; createdAt: string }, now = Date.now(),
+): Promise<boolean> {
+  const at = Date.parse(ev.scheduledAt);
+  const created = Date.parse(ev.createdAt);
+  if (!Number.isFinite(at) || !Number.isFinite(created)) return false;
+  if (Math.abs(now - at) > PREMHELD_WINDOW_MS || at - created < PREMHELD_LEAD_MS) return false;
+  await sendAwards([{ id: `premheld:${ev.id}`, user: ev.hostUsername, kind: 'premheld' }], now);
+  return true;
 }
 
 // ── earning ───────────────────────────────────────────────────────────────
@@ -454,38 +223,10 @@ export function minuteRewards(rooms: SampleRoom[]): Map<string, { points: number
   return out;
 }
 
-// What each account earned watching or streaming today (UTC), by `user|kind`.
-// After a restart the day's total is read back from the ledger once.
-const liveToday = new Map<string, { day: string; points: number }>();
-const liveDay = (at: number) => new Date(at).toISOString().slice(0, 10);
-
-async function liveSoFar(user: string, kind: 'watch' | 'stream', at: number): Promise<{ day: string; points: number }> {
-  const key = `${user}|${kind}`;
-  const day = liveDay(at);
-  const hit = liveToday.get(key);
-  if (hit && hit.day === day) return hit;
-  let points = 0;
-  try {
-    const midnight = Date.parse(`${day}T00:00:00Z`);
-    // Newest first: today's rows come before anything older.
-    for (const r of await ledgerStore().history(user, 500)) {
-      if (r.at < midnight) break;
-      // The ledger has what was paid (doubled in a window): count the base.
-      if (r.kind === kind && r.delta > 0) points += r.delta / pointsMultiplier(kind, r.at);
-    }
-  } catch { /* unknown: count from now */ }
-  const fresh = { day, points };
-  liveToday.set(key, fresh);
-  return fresh;
-}
-
-/** What of `points` (watching or streaming) `user` may still earn today: the rest up to the daily cap. */
-export async function liveAllowance(user: string, kind: 'watch' | 'stream', points: number, at = Date.now()): Promise<number> {
-  const cap = kind === 'watch' ? WATCH_POINTS_PER_DAY : STREAM_POINTS_PER_DAY;
-  const t = await liveSoFar(user, kind, at);
-  const allowed = Math.max(0, Math.min(points, cap - t.points));
-  t.points += allowed;
-  return allowed;
+/** One minute of watching or streaming for each account (`units`: the
+ *  minutes, for the checker's daily cap and its live-watching quest). */
+export function earnMinute(rewards: Map<string, { points: number; kind: 'watch' | 'stream' }>, now = Date.now()): void {
+  for (const [user, r] of rewards) earn(user, r.points, r.kind, undefined, now, 1);
 }
 
 async function sampleMinute(): Promise<void> {
@@ -500,19 +241,63 @@ async function sampleMinute(): Promise<void> {
       withPeople.push({ name: room.name, metadata: room.metadata, participants: await roomService.listParticipants(room.name) });
     } catch { /* skip this room this minute */ }
   }
-  // No stream on the record for watching either (viewing history stays private).
-  const rewards = minuteRewards(withPeople);
-  for (const [user, r] of rewards) {
-    const allowed = await liveAllowance(user, r.kind, r.points);
-    if (allowed > 0) earn(user, allowed, r.kind);
-  }
+  // No stream on the record for watching either (viewing history stays
+  // private). The checker caps the day; the minutes also count for the
+  // live-watching quest there, past the cap too.
+  const now = Date.now();
+  earnMinute(minuteRewards(withPeople), now);
   // Awards that need the whole stream: a collab, a watch party, a first
-  // stream, 10 viewers, and the live-watching quest (lib/pointsStreamAwards.ts,
-  // loaded here as it pays through lib/pointsAwards.ts, which loads this file).
+  // stream, 10 viewers (lib/pointsStreamAwards.ts).
   try {
     const { streamMinute } = await import('./pointsStreamAwards.js');
-    await streamMinute(withPeople, rewards);
+    await streamMinute(withPeople, now);
   } catch { /* points never break a stream */ }
+}
+
+// ── the batch ─────────────────────────────────────────────────────────────
+
+// Earnings wait here and go out with the next batch (POINTS_BATCH_MIN): one
+// row per account, kind and ref, then into the outbox (lib/pointsClient.ts),
+// which keeps them until the checker answered. A crash loses at most the
+// batch not cut yet, never one in the outbox.
+interface Pending { user: string; kind: LiveKind; ref?: string; amount: number; units: number; at: number }
+type LiveKind = 'watch' | 'stream' | 'chat' | 'boost' | 'raid' | 'battle';
+const pending = new Map<string, Pending>();
+
+function earn(user: string, amount: number, kind: LiveKind, ref?: string, at = Date.now(), units = 0): void {
+  if (amount <= 0) return;
+  // Never across a UTC midnight: the checker caps each day on its own.
+  const k = `${user}|${kind}|${ref ?? ''}|${utcDay(at)}`;
+  const cur = pending.get(k);
+  if (cur) { cur.amount += amount; cur.units += units; }
+  else pending.set(k, { user, kind, ...(ref ? { ref } : {}), amount, units, at });
+}
+
+let batchSeq = 0;
+/** A batch id: fixed when the batch is cut, so a resend is the same rows. */
+const batchId = (now: number) => `${now.toString(36)}${(batchSeq++ % 1296).toString(36).padStart(2, '0')}`;
+
+/** The waiting earnings as earn rows (and none waiting any more). */
+export function cutBatch(now = Date.now()): EarnRow[] {
+  if (pending.size === 0) return [];
+  const batch = batchId(now);
+  const rows: EarnRow[] = [...pending.values()].map((e) => ({
+    id: `${e.kind}:${batch}:${e.user}:${utcDay(e.at)}${e.ref ? `:${e.ref}` : ''}`,
+    user: e.user, kind: e.kind, ...(e.ref ? { ref: e.ref } : {}),
+    amount: e.amount, ...(e.units > 0 ? { units: e.units } : {}),
+    // The day the checker counts the cap on: when the batch began.
+    at: e.at,
+  }));
+  pending.clear();
+  return rows;
+}
+
+/** Cut the batch and send it with the rest of the outbox (`send: false` on
+ *  shutdown: queued only, sent after the restart). */
+export async function flushPoints(now = Date.now(), { send = true }: { send?: boolean } = {}): Promise<void> {
+  const rows = cutBatch(now);
+  if (rows.length) await queueEarn(rows).catch(() => undefined);
+  if (send) await flushOutbox(now).catch(() => 0);
 }
 
 export const POINTS_BATCH_MIN = Math.max(1, Number(process.env.POINTS_BATCH_MIN ?? 5) || 5);
@@ -520,7 +305,7 @@ let timer: ReturnType<typeof setInterval> | null = null;
 let flushTimer: ReturnType<typeof setInterval> | null = null;
 
 /** Count watching and streaming once a minute (POINTS_EARN_ENABLED=false turns
- *  that off), and pay out and log a batch every POINTS_BATCH_MIN minutes. */
+ *  that off), and send a batch every POINTS_BATCH_MIN minutes. */
 export function startPointsSampler(intervalMs = 60_000): void {
   if (!flushTimer) {
     flushTimer = setInterval(() => { void flushPoints(); }, POINTS_BATCH_MIN * 60_000);
@@ -536,13 +321,10 @@ export function sweepPoints(now = Date.now()): void {
   const minute = Math.floor(now / 60_000);
   for (const [u, s] of chatMinute) if (s.minute < minute) chatMinute.delete(u);
   for (const [k, at] of lastPairReward) if (now - at >= PAIR_REWARD_GAP_MS) lastPairReward.delete(k);
-  const today = liveDay(now);
-  for (const [k, t] of liveToday) if (t.day !== today) liveToday.delete(k);
 }
 
 export function resetPointsEarning(): void {
   pending.clear();
-  liveToday.clear();
   chatMinute.clear();
   lastPairReward.clear();
 }

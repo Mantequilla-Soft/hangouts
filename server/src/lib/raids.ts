@@ -1,6 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { earnForRaid } from './points.js';
-import { awardPoints } from './pointsAwards.js';
+import { earnForRaid, sendAwards } from './points.js';
 import type { Collection } from 'mongodb';
 import { getLiveDb } from './mongoDb.js';
 
@@ -83,7 +82,7 @@ export function startRaid(
     // Channel points for the raider (once an hour for the same two streamers),
     // and, when that paid, for the one raided.
     if (earnForRaid(raid.from, raid.target.host) > 0) {
-      void awardPoints([{ id: `raided:${raid.id}`, user: raid.target.host, kind: 'raided', ref: raid.from }]).catch(() => undefined);
+      void sendAwards([{ id: `raided:${raid.id}`, user: raid.target.host, kind: 'raided', ref: raid.from }]).catch(() => undefined);
     }
     void Promise.resolve(land(raid)).catch(() => undefined);
   }, RAID_COUNTDOWN_SEC * 1000);

@@ -5,7 +5,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { buildApp } from '../../src/app.js';
 import { makeToken } from '../setup.js';
-import { memoryPointsStore, memoryPollArchive, resetPolls, setPollStores } from '../../src/lib/polls.js';
+import { memoryPollArchive, resetPolls, setPollStores } from '../../src/lib/polls.js';
 import { resetPollBroadcasts } from '../../src/routes/polls.js';
 import { verifySessionToken } from '../../src/lib/session.js';
 import { memoryClipStore, setClipStore, clipStore, type StreamClip } from '../../src/lib/streamClips.js';
@@ -53,7 +53,7 @@ beforeEach(async () => {
   lk.rooms.set(ROOM, { name: ROOM, metadata: JSON.stringify({ host: 'badadib', mode: 'standalone', boost: { enabled: true, minBoostUsd: 0, creatorPayoutAccount: 'badadib' } }) });
   resetPolls();
   resetPollBroadcasts();
-  setPollStores({ points: memoryPointsStore(), archive: memoryPollArchive() });
+  setPollStores({ archive: memoryPollArchive() });
   setClipStore(memoryClipStore());
   const store = await import('../../src/lib/streamTemplates.js') as unknown as { _dockKeys: Map<string, unknown> };
   store._dockKeys.clear();
@@ -154,5 +154,22 @@ describe('the dock\'s clip suggestions', () => {
   it('says none when no viewer clipped, and needs the dock session or a login', async () => {
     expect((await ask(login)).json()).toEqual({ room: null, count: 0, clippers: 0 });
     expect((await app.inject({ method: 'GET', url: '/dock/clips', remoteAddress: ip() })).statusCode).toBe(401);
+  });
+});
+
+describe('stream time bought with points, for the OBS chat overlay', () => {
+  it('the dock session reads GET /points/stream-extra: forwarded to the checker as the owner', async () => {
+    const { fakeChecker } = await import('../helpers/fakeChecker.js');
+    const checker = fakeChecker();
+    try {
+      checker.on('GET /points/stream-extra', (c) => ({ body: { extraMs: c.headers['x-points-user'] === 'badadib' ? 1_800_000 : 0 } }));
+      const token = (await dockSession(await dockKey())).json().token;
+      const res = await app.inject({ method: 'GET', url: '/points/stream-extra', headers: bearer(token), remoteAddress: ip() });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual({ extraMs: 1_800_000 });
+      expect(checker.callsTo('GET /points/stream-extra')[0].headers['x-points-internal']).toBe('test-internal-secret');
+      // The dock session is not a login: the balance stays closed to it.
+      expect((await app.inject({ method: 'GET', url: '/points', headers: bearer(token), remoteAddress: ip() })).statusCode).toBe(401);
+    } finally { checker.uninstall(); }
   });
 });

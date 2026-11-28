@@ -17,7 +17,7 @@ import { getLiveDb } from './mongoDb.js';
  */
 
 export interface BacklogSystem {
-  /** raid: a host raiding in. The rest are points shop lines (lib/shopLive.ts):
+  /** raid: a host raiding in. The rest are points shop lines (the checker sells them, lib/liveShop.ts plays them):
    *  a highlighted message, a channel reward redeemed, a bounty put up or paid. */
   kind: 'raid' | 'highlight' | 'reward' | 'bounty' | 'bountydone' | 'member';
   /** The raiding host, or the viewer who paid. */

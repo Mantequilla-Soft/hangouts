@@ -8,7 +8,7 @@ import { requireAuth } from '../middleware/requireAuth.js';
 import { checkBan } from '../middleware/checkBan.js';
 import { canRecordVideo, canRecordAudio } from '../lib/permissions.js';
 import { FREE_STREAM_CAP_MS } from '../lib/streamQuota.js';
-import { streamExtraMs } from '../lib/shopLive.js';
+import { streamExtraMs } from '../lib/liveShop.js';
 import { publishRecordingToVod, getPublishState, hasPublish } from '../lib/streamVodPublish.js';
 import { noteVodRecording, cutPendingClips } from '../lib/vodClips.js';
 import { readFile, unlink, stat } from 'node:fs/promises';

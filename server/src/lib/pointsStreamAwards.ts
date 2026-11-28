@@ -1,8 +1,4 @@
-import { config } from '../config.js';
-import { liveStreamOf, type SampleRoom } from './points.js';
-import { awardPoints, utcDay, type AwardInput } from './pointsAwards.js';
-import { ledgerStore } from './pointsLedger.js';
-import { noteLiveWatch } from './pointsQuests.js';
+import { liveStreamOf, sendAwards, utcDay, type AwardInput, type SampleRoom } from './points.js';
 
 /**
  * Awards that need a whole stream, from the points sampler's minute (lib/points.ts
@@ -12,16 +8,18 @@ import { noteLiveWatch } from './pointsQuests.js';
  *   party    the host, once PARTY_VIEWERS signed-in viewers each stayed
  *            PARTY_MINUTES in the stream
  *   peak10   the host's first stream with PEAK_VIEWERS signed-in viewers at once
- *   first    the host's first stream (`first:<user>:stream`), for accounts
- *            whose first stream is on or after POINTS_FIRSTS_SINCE
+ *   first    the host's first stream (`first:<user>:stream`); the checker
+ *            pays it only for accounts whose first stream is on or after
+ *            its POINTS_FIRSTS_SINCE (it has the ledger)
  *
- * and the minutes of live watching the weekly quest counts. Viewers here are
- * signed-in Hive accounts other than the hosts: anonymous tabs are too easy
- * to open for an award.
+ * Viewers here are signed-in Hive accounts other than the hosts: anonymous
+ * tabs are too easy to open for an award. (The minutes of live watching the
+ * weekly quest counts travel with the watch rows, lib/points.ts.)
  *
  * The counts live in memory: a restart starts a stream's minutes again, which
- * only ever delays an award. Every award goes through awardPoints, so an id
- * pays once whatever the sampler sends.
+ * only ever delays an award. Every award is an earn row under its award id
+ * (lib/pointsClient.ts), so an id pays once whatever the sampler sends; the
+ * checker decides the amounts and limits.
  */
 
 export const COLLAB_MINUTES = 10;
@@ -42,20 +40,8 @@ const rooms = new Map<string, RoomState>();
 const peakSent = new Set<string>();
 const firstChecked = new Set<string>();
 
-/** A first stream counts only when the account has no stream earnings from
- *  before POINTS_FIRSTS_SINCE (the ledger keeps about a year of them). */
-async function firstStreamAward(host: string): Promise<AwardInput | null> {
-  const since = Date.parse(config.POINTS_FIRSTS_SINCE);
-  const earliest = await ledgerStore().earliest(host, 'stream');
-  if (earliest !== null && earliest < since) return null;
-  return { id: `first:${host}:stream`, user: host, kind: 'first' };
-}
-
-/** One sampler minute: `list` is every room with its people, `rewards` what
- *  that minute paid (its `watch` accounts are the live watchers). */
-export async function streamMinute(
-  list: SampleRoom[], rewards: Map<string, { kind: 'watch' | 'stream' }>, now = Date.now(),
-): Promise<AwardInput[]> {
+/** One sampler minute: `list` is every room with its people. */
+export async function streamMinute(list: SampleRoom[], now = Date.now()): Promise<AwardInput[]> {
   const awards: AwardInput[] = [];
   const seen = new Set<string>();
   const day = utcDay(now);
@@ -72,8 +58,7 @@ export async function streamMinute(
 
     if (live.onAir && !firstChecked.has(host)) {
       firstChecked.add(host);
-      const first = await firstStreamAward(host).catch(() => null);
-      if (first) awards.push(first);
+      awards.push({ id: `first:${host}:stream`, user: host, kind: 'first' });
     }
 
     if (live.viewers.length >= PEAK_VIEWERS && !peakSent.has(host)) {
@@ -103,9 +88,7 @@ export async function streamMinute(
   }
   for (const name of rooms.keys()) if (!seen.has(name)) rooms.delete(name);
 
-  if (awards.length) await awardPoints(awards, now).catch(() => undefined);
-  const watching = [...rewards].filter(([, r]) => r.kind === 'watch').map(([u]) => u);
-  await noteLiveWatch(watching, now).catch(() => undefined);
+  if (awards.length) await sendAwards(awards, now).catch(() => undefined);
   return awards;
 }
 

@@ -10,7 +10,7 @@ import { mutateRoomMetadata } from './roomMeta.js';
 import { createStreamRoom, closeStreamRoom, type RoomMetadata } from './streamRoom.js';
 import { getUserStatus } from './users.js';
 import { recordGoLive, FREE_STREAM_CAP_MS as FREE_CAP_MS } from './streamQuota.js';
-import { onStreamExtra, streamExtraMs } from './shopLive.js';
+import { onStreamExtra, streamExtraMs } from './liveShop.js';
 import { getTemplateById, setTemplateLastLiveAt, type TemplateDoc } from './streamTemplates.js';
 import { startStandaloneVod, stopStandaloneVod } from '../routes/recording.js';
 import { startDvrSession, stopDvrSession } from '../routes/dvr.js';
@@ -329,7 +329,7 @@ export async function startHeadlessStream(template: TemplateDoc, offerSdp: strin
     ingressId = linked.ingressId;
     const { resourceUrl, answer, headers, status } = linked;
 
-    // Free streams: plus the minutes bought with points for today (lib/shopLive.ts).
+    // Free streams: plus the minutes bought with points for today (lib/liveShop.ts).
     const extraMs = premium ? 0 : await streamExtraMs(owner);
     const capMs = streamCapMs(premium, extraMs);
     const session: Session = {

@@ -2,13 +2,6 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import type { FastifyInstance } from 'fastify';
 import { AccessToken } from 'livekit-server-sdk';
 
-// Read when lib/pointsToken.ts loads: a request waits this long for Magi.
-vi.hoisted(() => { process.env.POINTS_SPEND_WAIT_MS = '3000'; });
-
-vi.mock('../../src/lib/hive.js', () => ({
-  hiveClient: { database: { getAccounts: vi.fn(async (names: string[]) => names.map((name) => ({ name }))) } },
-}));
-
 const lk = vi.hoisted(() => ({
   rooms: new Map<string, Record<string, unknown>>(),
   sent: [] as Array<{ room: string; topic: string; payload: Record<string, unknown> }>,
@@ -38,17 +31,8 @@ vi.mock('../../src/lib/users.js', async (orig) => ({
 import { buildApp } from '../../src/app.js';
 import { config } from '../../src/config.js';
 import { makeToken } from '../setup.js';
-import { setMagiApi, type MagiApi, type MagiTx } from '../../src/lib/magi.js';
-import { memoryPointsStore, setPointsStore } from '../../src/lib/points.js';
-import { memoryLedgerStore, setLedgerStore } from '../../src/lib/pointsLedger.js';
-import { memoryTokenStore, resetPointsToken, setTokenEnabled, setTokenStore } from '../../src/lib/pointsToken.js';
-import { memoryShopStores, setShopStores } from '../../src/lib/pointsShop.js';
-import { memoryLiveShopStores, setLiveShopStores } from '../../src/lib/shopLive.js';
-import { memoryAccountShopStores, setAccountShopStores } from '../../src/lib/shopAccount.js';
 import { resetMemberships, setMembershipsFetch } from '../../src/lib/memberships.js';
-import {
-  memberPayTick, memoryMemberPays, payWithPoints, planJoin, setMemberPayStore,
-} from '../../src/lib/membershipPay.js';
+import { fakeChecker, type FakeChecker } from '../helpers/fakeChecker.js';
 import { getBacklog, resetBacklogs, setBacklogStore } from '../../src/lib/chatBacklog.js';
 import { resetKnownRooms } from '../../src/routes/chat.js';
 import { resetPolls } from '../../src/lib/polls.js';
@@ -103,67 +87,21 @@ const fakeFetch = vi.fn(async (input: string | URL | Request) => {
   return json(404, {});
 });
 
-// ── Magi ──────────────────────────────────────────────────────────────────
-
-const chain = { balance: 10_000, authority: true, payError: '' as string, pending: false, payRet: 'subscription started', noOutput: false };
-const rets = new Map<string, string>();
-const txs = new Map<string, MagiTx>();
-const magiCalls: Array<{ user: string; action: string; payload: unknown; contract: string }> = [];
-let n = 0;
-const nextTx = () => (++n).toString(16).padStart(40, '0');
-const magi: MagiApi = {
-  async read(calls) { return calls.map(() => ({ ok: true, ret: { balance: String(chain.balance), granted: true } })); },
-  async tx(id) {
-    const t = txs.get(id);
-    if (!t) return null;
-    return chain.pending ? { status: 'pending' } : t;
-  },
-  async output(id) {
-    if (chain.noOutput || chain.pending || !txs.has(id)) return null;
-    const t = txs.get(id)!;
-    return { ok: t.status === 'ok', ret: rets.get(id) ?? (t.action === 'pay_offer' ? chain.payRet : 'ok') };
-  },
-  async call(user, _key, action, payload, _rc, contract) {
-    if (!chain.authority) throw new Error('missing required posting authority');
-    const tx = nextTx();
-    const c = contract || 'vsc1test';
-    magiCalls.push({ user, action, payload, contract: c });
-    const failed = action === 'pay_offer' && !!chain.payError;
-    txs.set(tx, {
-      status: failed ? 'failed' : 'ok', ...(failed ? { error: chain.payError } : {}),
-      caller: `hive:${user}`, contract: c, action, payload: typeof payload === 'string' ? payload : JSON.stringify(payload),
-    });
-    return tx;
-  },
-};
-
-let points: ReturnType<typeof memoryPointsStore>;
-let ledger: ReturnType<typeof memoryLedgerStore>;
+let points: FakeChecker;
 
 beforeAll(async () => {
-  (config as { POINTS_TOKEN_CONTRACT: string }).POINTS_TOKEN_CONTRACT = 'vsc1test';
-  (config as { POINTS_SPEND_SIGNER_POSTING_KEY: string }).POINTS_SPEND_SIGNER_POSTING_KEY = 'signer-key';
-  (config as { SUBS_CONTRACT_ID: string }).SUBS_CONTRACT_ID = 'vsc1subs';
   app = await buildApp({ logger: false });
   for (const u of ['fan', 'alice', 'bob', 'mod1']) auth[u] = { authorization: `Bearer ${await makeToken(u)}` };
 });
 afterAll(() => {
-  (config as { POINTS_TOKEN_CONTRACT: string }).POINTS_TOKEN_CONTRACT = '';
-  (config as { POINTS_SPEND_SIGNER_POSTING_KEY: string }).POINTS_SPEND_SIGNER_POSTING_KEY = '';
-  (config as { SUBS_CONTRACT_ID: string }).SUBS_CONTRACT_ID = '';
   (config as { MEMBERSHIPS_API_URL: string }).MEMBERSHIPS_API_URL = '';
-  setTokenEnabled(null);
   setMembershipsFetch(null);
   resetMemberships();
-  setMemberPayStore(null);
-  setShopStores(null);
-  setLiveShopStores(null);
-  setAccountShopStores(null);
+  points?.uninstall();
 });
 
 beforeEach(() => {
   (config as { MEMBERSHIPS_API_URL: string }).MEMBERSHIPS_API_URL = 'https://checker.test';
-  (config as { POINTS_SPEND_SIGNER_POSTING_KEY: string }).POINTS_SPEND_SIGNER_POSTING_KEY = 'signer-key';
   resetMemberships();
   setMembershipsFetch(fakeFetch as unknown as typeof fetch);
   checker.settings.clear();
@@ -175,26 +113,8 @@ beforeEach(() => {
   checker.posts.set('alice/hbd-vlog', { oneTime: true, offerId: 12, asset: 'hbd', price: 2 });
   checker.posts.set('alice/members-vlog', { oneTime: false });
   checker.calls.length = 0;
-  points = memoryPointsStore();
-  setPointsStore(points);
-  for (const u of ['fan', 'alice', 'bob']) points.balances.set(u, 10_000);
-  ledger = memoryLedgerStore();
-  setLedgerStore(ledger);
-  const token = memoryTokenStore();
-  token.airdrop = true;
-  setTokenStore(token);
-  setTokenEnabled(false);
-  resetPointsToken();
-  setMagiApi(magi);
-  Object.assign(chain, { balance: 10_000, authority: true, payError: '', pending: false, payRet: 'subscription started', noOutput: false });
-  txs.clear();
-  rets.clear();
-  checker.bought = { posts: [], playlists: [] };
-  magiCalls.length = 0;
-  setMemberPayStore(memoryMemberPays());
-  setShopStores(memoryShopStores());
-  setLiveShopStores(memoryLiveShopStores());
-  setAccountShopStores(memoryAccountShopStores());
+  points?.uninstall();
+  points = fakeChecker();
   lk.rooms.clear();
   lk.rooms.set(ROOM, { host: 'alice', mode: 'standalone', mods: ['mod1'] });
   lk.sent.length = 0;
@@ -210,7 +130,6 @@ const call = (method: 'GET' | 'POST' | 'PUT', url: string, who?: string, payload
   method, url, ...(who ? { headers: auth[who] } : {}), remoteAddress: addr(), ...(payload !== undefined ? { payload } : {}),
 });
 const chat = (who: string, text = 'hello') => call('POST', `/rooms/${ROOM}/chat`, who, { text, timestamp: Date.now() });
-const bal = (u: string) => points.balances.get(u);
 
 async function guestToken(identity = 'guest-abc') {
   const at = new AccessToken('test-key', 'test-secret', { identity, name: 'Guesty' });
@@ -329,305 +248,33 @@ describe('members-only polls', () => {
     const poll = res.json().poll;
     const no = await call('POST', `/rooms/${ROOM}/polls/${poll.id}/stake`, 'bob', { option: 0, amount: 100 });
     expect(no.statusCode).toBe(403);
-    expect(bal('bob')).toBe(10_000);
+    expect(points.callsTo('POST /points/internal/spend')).toHaveLength(0);
     expect((await call('POST', `/rooms/${ROOM}/polls/${poll.id}/stake`, 'fan', { option: 0, amount: 100 })).statusCode).toBe(200);
+    expect(points.callsTo('POST /points/internal/spend').map((c) => c.body.user)).toEqual(['fan']);
   });
 });
 
-// ── shop ──────────────────────────────────────────────────────────────────
+// ── paying with points: the checker's ────────────────────────────────────
 
-describe('points shop: member discount and member emotes', () => {
-  const buy = (who: string, item: string, body: Record<string, unknown>) => call('POST', '/points/shop/buy', who, { item, ...body });
+describe('memberships paid with points are proxied to the checker', () => {
+  it('GET /channels/:owner/membership goes with the signed-in user, or none', async () => {
+    points.on('GET /channels/:owner/membership', (c) => ({ body: { enabled: true, channel: c.params.owner, you: c.headers['x-points-user'] ?? null } }));
+    expect((await call('GET', '/channels/alice/membership', 'fan')).json()).toEqual({ enabled: true, channel: 'alice', you: 'fan' });
+    expect((await call('GET', '/channels/alice/membership')).json()).toEqual({ enabled: true, channel: 'alice', you: null });
+  });
 
-  it('a member pays the channel discount on its fixed-price items; the server sets the price', async () => {
-    const res = await buy('fan', 'highlight', { room: ROOM, text: 'hi', price: 1 });
+  it('joining, a playlist, a post: the body as it is, the answer as it is', async () => {
+    points.on('POST /points/memberships/join', (c) => ({ status: 201, body: { payment: { offerId: c.body.offerId }, balance: 9500 } }));
+    points.on('POST /points/posts/buy', () => ({ status: 428, body: { code: 'sign', op: ['custom_json', {}], txField: 'approveTx' } }));
+    const res = await call('POST', '/points/memberships/join', 'fan', { channel: 'alice', offerId: 7, interval: 'monthly' });
     expect(res.statusCode).toBe(201);
-    expect(res.json().order).toMatchObject({ price: 400, fullPrice: 500, discountPct: 20, channel: 'alice' });
-    expect(bal('fan')).toBe(9_600);
-    const full = await buy('bob', 'highlight', { room: ROOM, text: 'hi' });
-    expect(full.json().order.price).toBe(500);
-    expect(full.json().order.fullPrice).toBeUndefined();
-    expect(bal('bob')).toBe(9_500);
-  });
-
-  it('no discount on amounts the buyer picks (a bounty pledge), nor with memberships off', async () => {
-    const pledge = await buy('fan', 'bounty', { room: ROOM, text: 'Do a handstand', amount: 1000 });
-    expect(pledge.statusCode).toBe(201);
-    expect(pledge.json().order.price).toBe(1000);
-    (config as { MEMBERSHIPS_API_URL: string }).MEMBERSHIPS_API_URL = '';
-    const res = await buy('fan', 'highlight', { room: ROOM, text: 'hi' });
-    expect(res.json().order.price).toBe(500);
-  });
-
-  it('member emotes: the sticker set is not sold to non-members, members have it', async () => {
-    const no = await buy('bob', 'stickers', { channel: 'alice' });
-    expect(no.statusCode).toBe(403);
-    expect(no.json()).toMatchObject({ code: 'members_only', channel: 'alice', join: true });
-    const member = await buy('fan', 'stickers', { channel: 'alice' });
-    expect(member.statusCode).toBe(409);
-    expect(member.json().code).toBe('member');
-    expect(bal('bob')).toBe(10_000);
-    checker.settings.set('alice', { ...ALICE, perks: { ...ALICE.perks, emotes: false } });
-    resetMemberships();
-    expect((await buy('bob', 'stickers', { channel: 'alice' })).statusCode).toBe(201);
-  });
-});
-
-describe('GET /channels/:owner/membership', () => {
-  it('what the channel offers, and your part signed in', async () => {
-    const anon = await call('GET', '/channels/alice/membership');
-    expect(anon.json()).toMatchObject({ enabled: true, color: '#ff8800', badgeName: 'Crew', shopDiscountPct: 20, you: null });
-    expect(anon.json().offers.map((o: { points: boolean }) => o.points)).toEqual([true, false]);
-    const fan = await call('GET', '/channels/alice/membership', 'fan');
-    expect(fan.json().you).toEqual({ member: true, look: { color: '#ff8800', badgeName: 'Crew', months: 4 }, discountPct: 20 });
-    expect((await call('GET', '/channels/alice/membership', 'bob')).json().you).toMatchObject({ member: false, discountPct: 0 });
-    expect((await call('GET', '/channels/bob/membership')).json()).toEqual({ enabled: false, channel: 'bob' });
-    (config as { MEMBERSHIPS_API_URL: string }).MEMBERSHIPS_API_URL = '';
-    expect((await call('GET', '/channels/alice/membership', 'fan')).json().enabled).toBe(false);
-  });
-});
-
-// ── paying with points ────────────────────────────────────────────────────
-
-describe('POST /points/memberships/join', () => {
-  const join = (who: string, body: Record<string, unknown> = {}) => call('POST', '/points/memberships/join', who, {
-    channel: 'alice', offerId: 7, interval: 'monthly', ...body,
-  });
-
-  it('token off: 409 token_required, nothing signed', async () => {
-    const res = await join('bob');
-    expect(res.statusCode).toBe(409);
-    expect(res.json().code).toBe('token_required');
-    expect(magiCalls).toHaveLength(0);
-  });
-
-  it('memberships off: 404', async () => {
-    setTokenEnabled(true);
-    (config as { MEMBERSHIPS_API_URL: string }).MEMBERSHIPS_API_URL = '';
-    expect((await join('bob')).statusCode).toBe(404);
-  });
-
-  it('token on: approve then pay_offer, both as the user; the points leave the payer', async () => {
-    setTokenEnabled(true);
-    const res = await join('bob');
-    expect(res.statusCode).toBe(201);
-    expect(magiCalls).toEqual([
-      { user: 'bob', action: 'approve', payload: { spender: 'contract:vsc1subs', amount: '500' }, contract: 'vsc1test' },
-      { user: 'bob', action: 'pay_offer', payload: '7|monthly', contract: 'vsc1subs' },
-    ]);
-    const body = res.json();
-    expect(body.payment).toMatchObject({ status: 'ok', amount: 500, type: 'membership', channel: 'alice', interval: 'monthly' });
-    expect(body.balance).toBe(9_500);
-    // A new subscription's first interval goes straight to the creator (the contract says so).
-    expect(bal('alice')).toBe(10_500);
-    expect(ledger.rows.find((r) => r.user === 'alice')).toMatchObject({ delta: 500, kind: 'transfer', ref: 'bob', mint: 'chain' });
-    expect(ledger.rows.find((r) => r.user === 'bob')).toMatchObject({ delta: -500, kind: 'transfer', ref: 'member:alice', mint: 'chain' });
-    const s = await call('GET', `/points/spends/${body.payment.id}`, 'bob');
-    expect(s.json()).toMatchObject({ status: 'ok', type: 'membership', amount: 500 });
-    expect((await call('GET', `/points/spends/${body.payment.id}`, 'fan')).statusCode).toBe(404);
-  });
-
-  it('a top-up waits in the contract: only the payer moves; no contract answer: the creator is not credited', async () => {
-    setTokenEnabled(true);
-    chain.payRet = 'subscription topped up';
-    expect((await join('bob')).statusCode).toBe(201);
-    expect(bal('bob')).toBe(9_500);
-    expect(bal('alice')).toBe(10_000);
-    chain.payRet = 'subscription reactivated';
-    expect((await join('fan')).statusCode).toBe(201);
-    expect(bal('alice')).toBe(10_500);
-  });
-
-  it('waits for the contract answer before it settles a membership', async () => {
-    setTokenEnabled(true);
-    chain.noOutput = true;
-    const plan = await planJoin('bob', { channel: 'alice', offerId: 7, interval: 'monthly' });
-    const res = await payWithPoints('bob', plan, { waitMs: 0 });
-    expect(res.state).toBe('pending');
-    expect(bal('bob')).toBe(10_000);
-    chain.noOutput = false;
-    await memberPayTick();
-    expect(bal('bob')).toBe(9_500);
-    expect(bal('alice')).toBe(10_500);
-  });
-
-  it('without posting authority: the wallet signs the approve, then the pay', async () => {
-    setTokenEnabled(true);
-    chain.authority = false;
-    const first = await join('bob');
-    expect(first.statusCode).toBe(428);
-    expect(first.json()).toMatchObject({ code: 'sign', txField: 'approveTx', step: 'approve' });
-    const approveOp = first.json().op[1];
-    expect(JSON.parse(approveOp.json)).toMatchObject({ contract_id: 'vsc1test', action: 'approve', caller: 'hive:bob' });
-    expect(JSON.parse(JSON.parse(approveOp.json).payload)).toEqual({ spender: 'contract:vsc1subs', amount: '500' });
-
-    const approveTx = nextTx();
-    txs.set(approveTx, { status: 'ok', caller: 'hive:bob', contract: 'vsc1test', action: 'approve', payload: JSON.stringify({ spender: 'contract:vsc1subs', amount: '500' }) });
-    const second = await join('bob', { approveTx });
-    expect(second.statusCode).toBe(428);
-    expect(second.json()).toMatchObject({ code: 'sign', txField: 'payTx', step: 'pay', approveTx });
-    const payOp = JSON.parse(second.json().op[1].json);
-    expect(payOp).toMatchObject({ contract_id: 'vsc1subs', action: 'pay_offer', payload: '7|monthly', caller: 'hive:bob' });
-
-    const payTx = nextTx();
-    txs.set(payTx, { status: 'ok', caller: 'hive:bob', contract: 'vsc1subs', action: 'pay_offer', payload: '7|monthly' });
-    const done = await join('bob', { approveTx, payTx });
-    expect(done.statusCode).toBe(201);
-    expect(bal('bob')).toBe(9_500);
-    // The same pay transaction pays once.
-    const again = await join('bob', { approveTx, payTx });
-    expect(again.statusCode).toBe(409);
-    expect(again.json().code).toBe('used');
-    expect(bal('bob')).toBe(9_500);
-  });
-
-  it('a transaction that is not this payment is refused', async () => {
-    setTokenEnabled(true);
-    const payTx = nextTx();
-    txs.set(payTx, { status: 'ok', caller: 'hive:bob', contract: 'vsc1subs', action: 'pay_offer', payload: '7|yearly' });
-    const res = await join('bob', { payTx });
-    expect(res.statusCode).toBe(400);
-    expect(res.json().code).toBe('invalid');
-  });
-
-  it('not enough points on chain, a failed pay, a non-points offer, your own channel', async () => {
-    setTokenEnabled(true);
-    chain.balance = 100;
-    const poor = await join('bob');
-    expect(poor.statusCode).toBe(400);
-    expect(poor.json().code).toBe('insufficient');
-    expect(magiCalls).toHaveLength(0);
-    chain.balance = 10_000;
-    chain.payError = 'offer is paused';
-    const failed = await join('bob');
-    expect(failed.statusCode).toBe(400);
-    expect(failed.json()).toMatchObject({ code: 'failed', message: 'offer is paused' });
-    expect(bal('bob')).toBe(10_000);
-    chain.payError = '';
-    expect((await join('bob', { offerId: 8 })).json().code).toBe('not_points');
-    expect((await join('bob', { interval: 'weekly' })).json().code).toBe('invalid');
-    expect((await join('bob', { offerId: 99 })).json().code).toBe('no_offer');
-    expect((await join('alice')).json().code).toBe('own');
-  });
-
-  it('pending: answered 202, followed in the background, polled like a spend', async () => {
-    setTokenEnabled(true);
-    chain.pending = true;
-    const plan = await planJoin('bob', { channel: 'alice', offerId: 7, interval: 'yearly' });
-    const res = await payWithPoints('bob', plan, { waitMs: 0 });
-    expect(res.state).toBe('pending');
-    const id = res.payment.id;
-    expect((await call('GET', `/points/spends/${id}`, 'bob')).json()).toMatchObject({ status: 'sent', type: 'membership', amount: 5000 });
-    // A second server-signed try while it runs is refused.
-    expect((await join('bob', { interval: 'yearly' })).json().code).toBe('busy');
-    chain.pending = false;
-    await memberPayTick();
-    await memberPayTick();
-    expect((await call('GET', `/points/spends/${id}`, 'bob')).json()).toMatchObject({ status: 'ok' });
-    expect(bal('bob')).toBe(5_000);
-    expect(magiCalls.map((c) => c.action)).toEqual(['approve', 'pay_offer']);
-  });
-});
-
-describe('POST /points/playlists/buy', () => {
-  const buyList = (who: string, body: Record<string, unknown> = {}) => call('POST', '/points/playlists/buy', who, { channel: 'alice', playlistId: 'pl1', ...body });
-
-  it('only members of the channel; the price goes straight to the creator', async () => {
-    setTokenEnabled(true);
-    const no = await buyList('bob');
-    expect(no.statusCode).toBe(403);
-    expect(no.json()).toMatchObject({ code: 'members_only', channel: 'alice', join: true });
-    const res = await buyList('fan');
-    expect(res.statusCode).toBe(201);
-    expect(res.json().payment).toMatchObject({ type: 'playlist', playlistId: 'pl1', amount: 300, status: 'ok' });
-    expect(magiCalls[1]).toEqual({ user: 'fan', action: 'pay_offer', payload: '9', contract: 'vsc1subs' });
-    expect(bal('fan')).toBe(9_700);
-    expect(bal('alice')).toBe(10_300);
-  });
-
-  it('a second buy of the same playlist is refused', async () => {
-    setTokenEnabled(true);
-    checker.bought.playlists.push({ playlistId: 'pl1', channel: 'alice', buyer: 'fan', at: '2026-11-28T00:00:00Z' });
-    const res = await buyList('fan');
-    expect(res.statusCode).toBe(409);
-    expect(res.json().code).toBe('already_bought');
-    expect(magiCalls).toHaveLength(0);
-  });
-
-  it('not for sale, not in points, token off', async () => {
-    setTokenEnabled(true);
-    expect((await buyList('fan', { playlistId: 'nope' })).statusCode).toBe(404);
-    expect((await buyList('fan', { channel: 'bob' })).statusCode).toBe(404);
-    checker.settings.set('alice', { ...ALICE, paidPlaylists: [{ playlistId: 'pl1', offerId: 9, asset: 'hbd', price: 3 }] });
-    expect((await buyList('fan')).json().code).toBe('not_points');
-    setTokenEnabled(false);
-    expect((await buyList('fan')).json().code).toBe('token_required');
-  });
-});
-
-describe('POST /points/posts/buy', () => {
-  const buyPost = (who: string, body: Record<string, unknown> = {}) => call('POST', '/points/posts/buy', who, { author: 'alice', permlink: 'secret-vlog', ...body });
-
-  it('anyone but the author buys it once; the price goes straight to the author', async () => {
-    setTokenEnabled(true);
-    const res = await buyPost('bob');
-    expect(res.statusCode).toBe(201);
-    expect(res.json().payment).toMatchObject({ type: 'post', author: 'alice', permlink: 'secret-vlog', amount: 250, status: 'ok' });
-    expect(magiCalls).toEqual([
-      { user: 'bob', action: 'approve', payload: { spender: 'contract:vsc1subs', amount: '250' }, contract: 'vsc1test' },
-      { user: 'bob', action: 'pay_offer', payload: '11', contract: 'vsc1subs' },
-    ]);
-    expect(bal('bob')).toBe(9_750);
-    expect(bal('alice')).toBe(10_250);
-    expect(ledger.rows.find((r) => r.user === 'bob')).toMatchObject({ delta: -250, ref: 'post:alice/secret-vlog', mint: 'chain' });
-    const s = await call('GET', `/points/spends/${res.json().payment.id}`, 'bob');
-    expect(s.json()).toMatchObject({ status: 'ok', type: 'post', permlink: 'secret-vlog' });
-  });
-
-  it('a second buy of the same post is refused, also when its price row is gone (matched by videoId)', async () => {
-    setTokenEnabled(true);
-    checker.posts.set('alice/secret-vlog', { oneTime: true, offerId: 11, asset: 'token:vsc1test', price: 250, permlink: 'secret-vlog', videoId: 'abc123' });
-    checker.bought.posts.push({ videoId: 'abc123', author: 'alice', permlink: null, channel: 'alice', buyer: 'bob' });
-    const res = await buyPost('bob');
-    expect(res.statusCode).toBe(409);
-    expect(res.json().code).toBe('already_bought');
-    checker.bought.posts = [{ videoId: 'zzz', author: 'alice', permlink: 'secret-vlog', channel: 'alice', buyer: 'bob' }];
-    expect((await buyPost('bob')).json().code).toBe('already_bought');
-    expect((await buyPost('fan')).statusCode).toBe(201);
-    expect(magiCalls.map((c) => c.user)).toEqual(['fan', 'fan']);
-  });
-
-  it('not for sale, not in points, your own, token off', async () => {
-    setTokenEnabled(true);
-    const off = await buyPost('bob', { permlink: 'members-vlog' });
-    expect(off.statusCode).toBe(404);
-    expect(off.json().code).toBe('not_for_sale');
-    expect((await buyPost('bob', { permlink: 'nope' })).json().code).toBe('not_for_sale');
-    expect((await buyPost('bob', { permlink: 'hbd-vlog' })).json().code).toBe('not_points');
-    const own = await buyPost('alice');
-    expect(own.statusCode).toBe(400);
-    expect(own.json().code).toBe('own');
-    setTokenEnabled(false);
-    const t = await buyPost('bob');
-    expect(t.statusCode).toBe(409);
-    expect(t.json().code).toBe('token_required');
-    expect(magiCalls).toHaveLength(0);
-  });
-
-  it('without posting authority: the wallet signs approve, then pay', async () => {
-    setTokenEnabled(true);
-    chain.authority = false;
-    const first = await buyPost('bob');
-    expect(first.statusCode).toBe(428);
-    expect(first.json().txField).toBe('approveTx');
-    const approveTx = nextTx();
-    txs.set(approveTx, { status: 'ok', caller: 'hive:bob', contract: 'vsc1test', action: 'approve', payload: JSON.stringify({ spender: 'contract:vsc1subs', amount: '250' }) });
-    const second = await buyPost('bob', { approveTx });
-    expect(second.json()).toMatchObject({ txField: 'payTx' });
-    expect(JSON.parse(second.json().op[1].json)).toMatchObject({ contract_id: 'vsc1subs', action: 'pay_offer', payload: '11' });
-    const payTx = nextTx();
-    txs.set(payTx, { status: 'ok', caller: 'hive:bob', contract: 'vsc1subs', action: 'pay_offer', payload: '11' });
-    expect((await buyPost('bob', { approveTx, payTx })).statusCode).toBe(201);
-    expect(bal('alice')).toBe(10_250);
+    expect(res.json()).toEqual({ payment: { offerId: 7 }, balance: 9500 });
+    const [c] = points.callsTo('POST /points/memberships/join');
+    expect(c.body).toEqual({ channel: 'alice', offerId: 7, interval: 'monthly' });
+    expect(c.headers['x-points-user']).toBe('fan');
+    const post = await call('POST', '/points/posts/buy', 'bob', { author: 'alice', permlink: 'secret-vlog' });
+    expect(post.statusCode).toBe(428);
+    expect(post.json().txField).toBe('approveTx');
+    expect((await call('POST', '/points/playlists/buy', undefined, { channel: 'alice', playlistId: 'pl1' })).statusCode).toBe(401);
   });
 });

@@ -1,24 +1,18 @@
-import { beforeEach, describe, expect, it } from 'vitest';
-import { memoryPointsStore, minuteRewards, setPointsStore, type SampleRoom } from '../../src/lib/points.js';
-import { memoryLedgerStore, newRow, setLedgerStore } from '../../src/lib/pointsLedger.js';
-import { memoryAwardStore, setAwardBanCheck, setAwardStore } from '../../src/lib/pointsAwards.js';
-import { memoryWatchMinuteStore, resetQuestMemory, setWatchMinuteStore } from '../../src/lib/pointsQuests.js';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { SampleRoom } from '../../src/lib/points.js';
 import { resetStreamAwards, streamMinute } from '../../src/lib/pointsStreamAwards.js';
+import { flushOutbox } from '../../src/lib/pointsClient.js';
+import { fakeChecker, type FakeChecker } from '../helpers/fakeChecker.js';
 
-let ledger: ReturnType<typeof memoryLedgerStore>;
-let watch: ReturnType<typeof memoryWatchMinuteStore>;
+// The award rows go to the checker (which pays each id once and decides the
+// amount): these tests look at what is sent.
+let checker: FakeChecker;
 
 beforeEach(() => {
-  setPointsStore(memoryPointsStore());
-  ledger = memoryLedgerStore();
-  setLedgerStore(ledger);
-  setAwardStore(memoryAwardStore());
-  setAwardBanCheck(async () => false);
-  watch = memoryWatchMinuteStore();
-  setWatchMinuteStore(watch);
-  resetQuestMemory();
+  checker = fakeChecker();
   resetStreamAwards();
 });
+afterEach(() => { checker.uninstall(); });
 
 const day = Date.UTC(2026, 10, 26, 12);
 const MIN = 60_000;
@@ -40,18 +34,24 @@ function room(opts: { name?: string; host?: string; guest?: string; viewers?: st
 async function minutes(n: number, rooms: () => SampleRoom[], from = day) {
   for (let i = 0; i < n; i += 1) {
     const list = rooms();
-    await streamMinute(list, minuteRewards(list), from + i * MIN);
+    await streamMinute(list, from + i * MIN);
   }
+  await flushOutbox();
 }
-const paid = (kind: string) => ledger.rows.filter((r) => r.kind === kind).map((r) => `${r.user}:${r.delta}${r.ref ? `:${r.ref}` : ''}`);
+const rows = (kind: string) => checker.callsTo('POST /points/internal/earn').flatMap((c) => c.body.rows as Array<{ id: string; user: string; kind: string; ref?: string }>)
+  .filter((r) => r.kind === kind);
+/** The awards sent of a kind, once per id: `user[:ref]`. */
+const paid = (kind: string) => [...new Map(rows(kind).map((r) => [r.id, `${r.user}${r.ref ? `:${r.ref}` : ''}`])).values()];
 
 describe('collab', () => {
   it('both hosts after 10 minutes together, once per pair per day', async () => {
     await minutes(9, () => [room({ guest: 'bob' })]);
     expect(paid('collab')).toEqual([]);
     await minutes(5, () => [room({ guest: 'bob' })], day + 9 * MIN);
-    expect(paid('collab')).toEqual(['alice:100:bob', 'bob:100:alice']);
-    // A second collab of the pair that day, in another stream: nothing.
+    expect(paid('collab')).toEqual(['alice:bob', 'bob:alice']);
+    expect(rows('collab').map((r) => r.id)).toEqual(['collab:2026-11-26:alice+bob:alice', 'collab:2026-11-26:alice+bob:bob']);
+    // A second collab of the pair that day, in another stream: the same ids
+    // (the checker pays an id once).
     await minutes(12, () => [room({ name: 'bob-zzz9999', host: 'bob', guest: 'alice' })], day + 3600_000);
     expect(paid('collab')).toHaveLength(2);
   });
@@ -69,7 +69,8 @@ describe('watch party', () => {
     await minutes(29, () => [room({ viewers: five })]);
     expect(paid('party')).toEqual([]);
     await minutes(3, () => [room({ viewers: five })], day + 29 * MIN);
-    expect(paid('party')).toEqual(['alice:200:alice-abc1234']);
+    expect(paid('party')).toEqual(['alice:alice-abc1234']);
+    expect(rows('party')[0].id).toBe('party:alice-abc1234:2026-11-26');
   });
 
   it('guests and 4 viewers are not a party', async () => {
@@ -84,7 +85,7 @@ describe('peak10', () => {
     await minutes(2, () => [room({ viewers: [...nine, 'alice~watch', 'guest-x1', 'obs-ingress'] })]);
     expect(paid('peak10')).toEqual([]);
     await minutes(2, () => [room({ viewers: [...nine, 'fan9aa'] })], day + 2 * MIN);
-    expect(paid('peak10')).toEqual(['alice:200']);
+    expect(paid('peak10')).toEqual(['alice']);
     resetStreamAwards();
     await minutes(1, () => [room({ name: 'alice-new0000', viewers: [...nine, 'fan9aa'] })], day + 30 * 24 * 3600_000);
     expect(paid('peak10')).toHaveLength(1);
@@ -92,23 +93,16 @@ describe('peak10', () => {
 });
 
 describe('first stream', () => {
-  it('500 for a first stream', async () => {
+  it('sent once when the host goes on air (the checker checks POINTS_FIRSTS_SINCE)', async () => {
     await minutes(3, () => [room({})]);
-    expect(paid('first')).toEqual(['alice:500:stream']);
-  });
-
-  it('nothing for someone who streamed before POINTS_FIRSTS_SINCE', async () => {
-    await ledger.insert([newRow('alice', 100, 'stream', Date.UTC(2026, 10, 10))]);
-    await minutes(3, () => [room({})]);
-    expect(paid('first')).toEqual([]);
+    expect(rows('first')).toEqual([{ id: 'first:alice:stream', user: 'alice', kind: 'first', at: day }]);
   });
 });
 
-describe('live watching for the quest', () => {
-  it('counts a minute per signed-in viewer, not the hosts', async () => {
-    await minutes(3, () => [room({ guest: 'bob', viewers: ['fanone', 'guest-1'] })]);
-    expect(await watch.get('fanone', '2026-W48')).toBe(3);
-    expect(await watch.get('alice', '2026-W48')).toBe(0);
-    expect(await watch.get('bob', '2026-W48')).toBe(0);
+describe('a checker that is down', () => {
+  it('the awards wait in the outbox and go out later with the same ids', async () => {
+    checker.down = true;
+    await minutes(3, () => [room({})]);
+    expect([...checker.outbox.rows.keys()]).toEqual(['first:alice:stream']);
   });
 });

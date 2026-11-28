@@ -2,7 +2,7 @@ import type { FastifyPluginAsync } from 'fastify';
 import { requireAuth } from '../middleware/requireAuth.js';
 import { roomService, generateRoomName, createLivekitToken } from '../lib/livekit.js';
 import { getUserStatus } from '../lib/users.js';
-import { awardScheduledStart } from '../lib/pointsAwards.js';
+import { awardScheduledStart } from '../lib/points.js';
 import {
   listEvents,
   getEventById,

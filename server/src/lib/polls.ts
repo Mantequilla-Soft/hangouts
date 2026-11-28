@@ -1,13 +1,10 @@
 import { randomBytes } from 'node:crypto';
 import type { Collection } from 'mongodb';
 import { getLiveDb } from './mongoDb.js';
-import { POINTS_START, applyPointsNow, memoryPointsStore, pointsBalance, pointsStore, setPointsStore, type PointsStore } from './points.js';
-import { registerSpendCompleter, setStakeLiveCheck, settlePrediction, spendOnChain, tokenConfigured, tokenLive } from './pointsToken.js';
-import { awardPoints } from './pointsAwards.js';
+import { sendAwards } from './points.js';
+import { reportLivePolls, settlePrediction } from './pointsClient.js';
+import { LiveEffectError, liveSpend, registerLiveEffect } from './liveSpend.js';
 import { isMember } from './memberships.js';
-
-// The points live in lib/points.ts now; kept here for older imports.
-export { POINTS_START, memoryPointsStore, pointsBalance, type PointsStore };
 
 /**
  * Polls and predictions in a live stream.
@@ -17,15 +14,12 @@ export { POINTS_START, memoryPointsStore, pointsBalance, type PointsStore };
  *               it is open; the host resolves it and the winners split the
  *               whole pot in proportion to their stake.
  *
- * Points are one balance per account across all streams (lib/points.ts). A
- * prediction changes balances only when it is resolved, in one batch, so a
- * server restart mid-prediction loses the prediction but never anybody's
- * points.
- *
- * With the 3SP token (lib/pointsToken.ts) a stake is a burn on Magi when it
- * is made, and counts once that is confirmed. The resolution mints the
- * winners' share; a cancelled or lost prediction (a restart) gives every
- * stake back (refundOrphanStakes).
+ * Points are one balance per account across all streams, kept by the
+ * checker. A stake is spent there when it is made (lib/liveSpend.ts: a 3SP
+ * burn, or the Mongo balance before the token) and counts once it is paid.
+ * The resolution is the checker's settle: the winners split the pot of the
+ * poll's stakes; a cancelled or lapsed prediction gives every stake back, and
+ * one a restart lost comes back on the checker's orphaned-stake sweep.
  *
  * One poll or prediction runs per room at a time. Live state is in memory;
  * finished results are archived (TTL one year) so they can be shown with the
@@ -63,8 +57,6 @@ export interface Poll {
   offset: number | null;
   votes: Map<string, number>;
   stakes: Map<string, { option: number; amount: number }>;
-  /** Its stakes are 3SP burns (already taken): resolve from those. */
-  chainStakes?: boolean;
   /** Only members of the channel (lib/memberships.ts) may vote or stake. */
   membersOnly?: boolean;
   winner?: number;
@@ -184,8 +176,7 @@ const fallbackArchive = memoryPollArchive();
 let archive: PollArchive = mongoArchive;
 
 /** Tests swap the stores. */
-export function setPollStores(next: { points?: PointsStore; archive?: PollArchive }): void {
-  if (next.points) setPointsStore(next.points);
+export function setPollStores(next: { archive?: PollArchive }): void {
   if (next.archive) archive = next.archive;
 }
 
@@ -242,8 +233,8 @@ async function finish(p: Poll, status: PollStatus): Promise<void> {
   p.endedAt = Date.now();
   if (active.get(p.room) === p) active.delete(p.room);
   onChange(p);
-  // Token stakes were burned when made: a cancelled prediction returns them.
-  if (p.kind === 'prediction' && status === 'cancelled' && tokenConfigured()) {
+  // Stakes were spent when made: a cancelled prediction gives them back.
+  if (p.kind === 'prediction' && status === 'cancelled' && p.stakes.size > 0) {
     await settlePrediction(p.id, null).catch((err) => console.warn('[Polls] stake refund failed:', err instanceof Error ? err.message : err));
   }
   try { await archive.save(toView(p)); }
@@ -324,14 +315,14 @@ export function vote(room: string, id: string, user: string, option: number): Po
   onChange(p);
   // 5 points for voting in someone else's poll (at most 5 a day).
   if (user.toLowerCase() !== p.host.toLowerCase()) {
-    void awardPoints([{ id: `pollvote:${p.id}:${user.toLowerCase()}`, user, kind: 'pollvote', ref: p.room }]).catch(() => undefined);
+    void sendAwards([{ id: `pollvote:${p.id}:${user.toLowerCase()}`, user, kind: 'pollvote', ref: p.room }]).catch(() => undefined);
   }
   return p;
 }
 
 export async function stake(
   room: string, id: string, user: string, option: number, amount: number, opts: { burnTx?: string } = {},
-): Promise<{ poll: Poll; balance: number } | { pending: true; spendId: string }> {
+): Promise<{ poll: Poll; balance: number | null } | { pending: true; spendId: string }> {
   const p = current(room, id);
   if (p.kind !== 'prediction') throw new PollError(400, 'This is a poll: vote instead.');
   takingPart(p);
@@ -341,23 +332,37 @@ export async function stake(
   if (!Number.isFinite(amt) || amt < 1) throw new PollError(400, 'Stake at least 1 point.');
   if (p.stakes.get(user) && p.stakes.get(user)!.option !== option) throw new PollError(409, 'You already picked the other outcome.');
   await assertMayTakePart(room, id, user);
-  if (await tokenLive()) {
-    // Burn first; the stake counts once Magi confirms it ('stake' completer).
-    const res = await spendOnChain(user, amt, { type: 'stake', room, poll: id, option }, { burnTx: opts.burnTx });
-    if (res.state === 'pending') return { pending: true, spendId: res.spend.id };
-    return { poll: p, balance: res.balance };
+  // Spent on the checker first; the stake counts once that is paid (now, or
+  // once Magi confirms the burn). An effect that cannot happen any more (the
+  // window closed meanwhile) gives the points back.
+  const res = await liveSpend(
+    {
+      user, amount: amt, kind: 'stake', ref: id, room, purpose: { poll: id, option },
+      ...(opts.burnTx ? { burnTx: opts.burnTx } : {}),
+    },
+    'stake',
+    { room, poll: id, option, madeAt: Date.now() },
+  );
+  if (res.state === 'pending') return { pending: true, spendId: res.spendId };
+  return { poll: p, balance: res.balance };
+}
+
+registerLiveEffect('stake', async (s, spend) => countStake(
+  String(s.room), String(s.poll), spend.user, Number(s.option), spend.amount, Number(s.madeAt),
+));
+
+/** A paid stake: count it while its prediction still takes it (made before
+ *  the window closed, not resolved yet). A throw gives the points back. */
+function countStake(room: string, id: string, user: string, option: number, amount: number, madeAt: number): { poll: string; option: number } {
+  const p = active.get(room);
+  if (!p || p.id !== id || (p.status !== 'open' && p.status !== 'locked') || madeAt >= p.endsAt) {
+    throw new LiveEffectError('The prediction closed before your stake was confirmed.');
   }
-  const balance = await pointsStore().get(user);
-  // Read the stake AFTER the await: two quick taps must not both spend the
-  // same points, and the window may have closed meanwhile.
-  takingPart(p);
   const prev = p.stakes.get(user);
-  if (prev && prev.option !== option) throw new PollError(409, 'You already picked the other outcome.');
-  const already = prev?.amount ?? 0;
-  if (already + amt > balance) throw new PollError(400, 'You do not have that many points.');
-  p.stakes.set(user, { option, amount: already + amt });
+  if (prev && prev.option !== option) throw new LiveEffectError('You already picked the other outcome.');
+  p.stakes.set(user, { option, amount: (prev?.amount ?? 0) + amount });
   onChange(p);
-  return { poll: p, balance: balance - already - amt };
+  return { poll: p.id, option };
 }
 
 /** Host: stop a poll early, or close a prediction's window early. */
@@ -368,51 +373,29 @@ export async function endPoll(room: string, id: string): Promise<Poll> {
   return p;
 }
 
-/** The point changes a resolution makes: winners split the pot by stake. */
-export function payouts(p: Poll, winner: number): Map<string, number> {
-  const deltas = new Map<string, number>();
-  let pot = 0;
-  let winPool = 0;
-  for (const s of p.stakes.values()) { pot += s.amount; if (s.option === winner) winPool += s.amount; }
-  // Nobody backed the winner: everyone keeps their points.
-  if (winPool === 0) return deltas;
-  for (const [user, s] of p.stakes) {
-    deltas.set(user, s.option === winner ? Math.floor((s.amount * pot) / winPool) - s.amount : -s.amount);
-  }
-  return deltas;
-}
-
 export async function resolvePrediction(room: string, id: string, winner: number): Promise<Poll> {
   const p = current(room, id);
   if (p.kind !== 'prediction') throw new PollError(400, 'Only a prediction is resolved.');
   if (!Number.isInteger(winner) || winner < 0 || winner >= p.options.length) throw new PollError(400, 'No such outcome.');
   p.winner = winner;
-  // Token stakes are already burned: pay the winners from the confirmed stakes.
-  if (p.chainStakes) await settlePrediction(p.id, winner);
-  else await applyPointsNow(payouts(p, winner), 'prediction');
+  // The stakes are spent already: the checker pays the winners from them
+  // (everyone back when nobody backed the winner).
+  if (p.stakes.size > 0) {
+    try { await settlePrediction(p.id, winner); } catch {
+      delete p.winner;
+      throw new PollError(503, 'The points could not be paid out right now. Try again in a minute.');
+    }
+  }
   await finish(p, 'resolved');
   return p;
 }
 
-// A confirmed stake burn: count it while its prediction still takes it (made
-// before the window closed, not resolved yet). A throw refunds the points.
-registerSpendCompleter('stake', async (spend) => {
-  const s = spend.purpose;
-  if (s.type !== 'stake') throw new Error('Not a stake.');
-  const p = active.get(s.room);
-  if (!p || p.id !== s.poll || (p.status !== 'open' && p.status !== 'locked') || spend.createdAt >= p.endsAt) {
-    throw new Error('The prediction closed before your stake was confirmed.');
-  }
-  const prev = p.stakes.get(spend.user);
-  if (prev && prev.option !== s.option) throw new Error('You already picked the other outcome.');
-  p.stakes.set(spend.user, { option: s.option, amount: (prev?.amount ?? 0) + spend.amount });
-  p.chainStakes = true;
-  onChange(p);
-  return { poll: p.id, option: s.option };
-});
-
-// Which predictions still run, for the orphaned-stake refund.
-setStakeLiveCheck((pollId) => [...active.values()].some((p) => p.id === pollId));
+/** Tell the checker which predictions run here (every minute): it gives back
+ *  the stakes of one that is gone. */
+export async function reportPredictions(): Promise<boolean> {
+  const polls = [...active.values()].filter((p) => p.kind === 'prediction').map((p) => p.id);
+  return reportLivePolls(polls);
+}
 
 export async function cancelPoll(room: string, id: string): Promise<Poll> {
   const p = current(room, id);

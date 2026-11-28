@@ -2,18 +2,12 @@ import type { FastifyPluginAsync, FastifyReply } from 'fastify';
 import { requireAuth } from '../middleware/requireAuth.js';
 import { checkBan } from '../middleware/checkBan.js';
 import {
-  PollError, activePoll, assertMayTakePart, cancelPoll, createPoll, endPoll, listRoomPolls, onPollChange, pointsBalance,
+  PollError, activePoll, assertMayTakePart, cancelPoll, createPoll, endPoll, listRoomPolls, onPollChange,
   resolvePrediction, stake, toView, vote, type Poll, type PollKind,
 } from '../lib/polls.js';
-import {
-  BATTLE_POINTS, BOOST_POINTS_BASE, BOOST_POINTS_MAX, BOOST_POINTS_PER_HBD, CHAT_POINTS_PER_MIN_MAX, POINTS_BOOST_MIN,
-  POINTS_START, POINTS_TTL_DAYS, RAID_POINTS, STREAM_POINTS_PER_MIN, WATCH_POINTS_PER_MIN, WATCH_POINTS_PER_DAY, STREAM_POINTS_PER_DAY, pointsDetails, pointsHistory,
-} from '../lib/points.js';
 import { readRoomMeta, sendRoomData, sessionUser, streamOffset } from '../lib/liveRoom.js';
-import { LOGIN_POINTS, RANK_POINTS, REMIX_PER_DAY, REMIX_POINTS } from '../lib/pointsAwards.js';
-import { PointsSpendError, chainBalance, tokenInfo, tokenLive } from '../lib/pointsToken.js';
-import { ledgerStore } from '../lib/pointsLedger.js';
-import { sendSpendError, sendSpendPending } from './pointsToken.js';
+import { PointsSpendError, pointsBalance } from '../lib/pointsClient.js';
+import { sendSpendError, sendSpendPending } from './pointsProxy.js';
 import { activeSettings } from '../lib/memberships.js';
 
 /**
@@ -81,14 +75,6 @@ function mine(p: Poll | null, user: string | null) {
   return s ? { myStake: s } : {};
 }
 
-async function tokenBalances(account: string): Promise<{ onChain: number | null; unminted: number }> {
-  const [onChain, unminted] = await Promise.all([
-    chainBalance(account).catch(() => null),
-    ledgerStore().unmintedTotal(account).catch(() => 0),
-  ]);
-  return { onChain, unminted };
-}
-
 export const pollRoutes: FastifyPluginAsync = async (fastify) => {
   // The running poll (or null), with the caller's vote and points when signed in.
   fastify.get('/rooms/:name/polls/active', {
@@ -101,8 +87,8 @@ export const pollRoutes: FastifyPluginAsync = async (fastify) => {
     const user = await sessionUser(request);
     let balance: number | undefined;
     if (user && p?.kind === 'prediction') {
-      // Token stakes are already taken from the balance; the others only at the end.
-      try { balance = (await pointsBalance(user)) - (p.chainStakes ? 0 : (p.stakes.get(user)?.amount ?? 0)); } catch { /* unknown */ }
+      // The checker's balance: stakes are taken from it when made.
+      balance = (await pointsBalance(user)) ?? undefined;
     }
     return reply.send({ poll: p ? toView(p) : null, ...mine(p, user), ...(balance !== undefined ? { balance } : {}) });
   });
@@ -117,85 +103,6 @@ export const pollRoutes: FastifyPluginAsync = async (fastify) => {
     return reply.send({ polls: await listRoomPolls(name) });
   });
 
-  // The signed-in account's points (one balance across all streams).
-  fastify.get('/points', {
-    preHandler: [requireAuth],
-    config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
-  }, async (request, reply) => {
-    reply.header('Cache-Control', 'no-store');
-    return reply.send({ balance: await pointsBalance(request.username) });
-  });
-
-  // Anyone's balance by account name (the 3Speak wallet shows it), with when
-  // it expires and what earns points, so the page needs no session here.
-  fastify.get('/users/:account/points', {
-    config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
-    schema: { params: { type: 'object', required: ['account'], properties: { account: { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9.-]{2,15}$' } } } },
-  }, async (request, reply) => {
-    const account = (request.params as { account: string }).account.toLowerCase();
-    const { balance, expiresAt } = await pointsDetails(account);
-    reply.header('Cache-Control', 'no-store');
-    return reply.send({
-      account,
-      balance,
-      expiresAt: expiresAt ? expiresAt.toISOString() : null,
-      start: POINTS_START,
-      ttlDays: POINTS_TTL_DAYS,
-      earn: {
-        watchPerMin: WATCH_POINTS_PER_MIN,
-        watchPerDay: WATCH_POINTS_PER_DAY,
-        chatPerWord: 1,
-        chatPerMinMax: CHAT_POINTS_PER_MIN_MAX,
-        streamPerMin: STREAM_POINTS_PER_MIN,
-        streamPerDay: STREAM_POINTS_PER_DAY,
-        raid: RAID_POINTS,
-        battle: BATTLE_POINTS,
-        boostBase: BOOST_POINTS_BASE,
-        boostPerHbd: BOOST_POINTS_PER_HBD,
-        boostMax: BOOST_POINTS_MAX,
-        login: LOGIN_POINTS,
-        rank: RANK_POINTS,
-        remix: REMIX_POINTS,
-        remixPerDay: REMIX_PER_DAY,
-      },
-      boostMin: POINTS_BOOST_MIN,
-      // 3SP: what is on Magi now, and the earnings not minted yet.
-      ...(await tokenLive() ? { token: { ...tokenInfo(), ...(await tokenBalances(account)) } } : {}),
-    });
-  });
-
-  // The wallet's points history: newest first, `before` (ms) pages back. Public
-  // like the chain log it mirrors (watching and chat rows name no stream).
-  fastify.get('/users/:account/points/history', {
-    config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
-    schema: {
-      params: { type: 'object', required: ['account'], properties: { account: { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9.-]{2,15}$' } } },
-      querystring: { type: 'object', properties: { before: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 100 } } },
-    },
-  }, async (request, reply) => {
-    const account = (request.params as { account: string }).account.toLowerCase();
-    const { before, limit = 30 } = request.query as { before?: number; limit?: number };
-    const rows = await pointsHistory(account, limit, before);
-    reply.header('Cache-Control', 'no-store');
-    return reply.send({
-      account,
-      items: rows.map((r) => ({ id: r.id, delta: r.delta, kind: r.kind, ...(r.ref ? { ref: r.ref } : {}), at: new Date(r.at).toISOString(), tx: r.tx })),
-      next: rows.length === limit ? rows[rows.length - 1].at : null,
-    });
-  });
-
-  // Older clients ask per channel: points are global now, the channel is ignored.
-  fastify.get('/points/:channel', {
-    preHandler: [requireAuth],
-    config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
-    schema: { params: { type: 'object', required: ['channel'], properties: { channel: { type: 'string', maxLength: 32 } } } },
-  }, async (request, reply) => {
-    const { channel } = request.params as { channel: string };
-    reply.header('Cache-Control', 'no-store');
-    return reply.send({ channel, balance: await pointsBalance(request.username) });
-  });
-
-  // Host: start a poll or a prediction.
   fastify.post('/rooms/:name/polls', {
     preHandler: [requireAuth, checkBan],
     config: { rateLimit: { max: 20, timeWindow: '5 minutes' }, dock: true },

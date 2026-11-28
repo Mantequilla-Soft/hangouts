@@ -28,9 +28,8 @@ import {
 import { sendBoostPayout, sendBoostRefund } from './boostPayout.js';
 import { recordBoost } from './streamStats.js';
 import { recordBoostTally } from './boostGoals.js';
-import { POINTS_BOOST_MAX, POINTS_BOOST_MIN, POINTS_PER_HBD, applyPointsNow, earnForBoost, spendPoints } from './points.js';
-import { registerSpendCompleter, spendOnChain, tokenLive, type SpendPurpose } from './pointsToken.js';
-import { recordSupport } from './pointsShop.js';
+import { POINTS_BOOST_MAX, POINTS_BOOST_MIN, POINTS_PER_HBD, earnForBoost } from './points.js';
+import { LiveEffectError, liveSpend, registerLiveEffect } from './liveSpend.js';
 import { noteBoost } from './streamHighlights.js';
 import { recordBattleBoost } from './battles.js';
 
@@ -342,7 +341,7 @@ export async function processPointsBoost(input: {
   recipient?: string;
   /** The txid of a burn the sender's wallet signed (after a 428). */
   burnTx?: string;
-}, lk: RoomServiceClient = roomService): Promise<{ event: BoostEvent; balance: number } | { pending: true; spendId: string }> {
+}, lk: RoomServiceClient = roomService): Promise<{ event: BoostEvent; balance: number | null } | { pending: true; spendId: string }> {
   const amount = Math.floor(Number(input.amount));
   if (!Number.isFinite(amount) || amount < POINTS_BOOST_MIN) {
     throw new PointsBoostError(400, `A points boost is at least ${POINTS_BOOST_MIN.toLocaleString('en-US')} points.`);
@@ -370,31 +369,43 @@ export async function processPointsBoost(input: {
     : hostAccount;
   const minUsd = boostMinUsd(meta);
 
-  // The token: the sender burns the points on Magi first; the boost goes out
-  // once that is confirmed (the 'boost' completer below), or comes back.
-  if (await tokenLive()) {
-    const purpose: SpendPurpose = {
-      type: 'boost', room: input.room, message, recipient, minUsd,
-      ...(input.displayName ? { displayName: input.displayName.slice(0, 64) } : {}),
-    };
-    const res = await spendOnChain(sender, amount, purpose, { burnTx: input.burnTx });
-    if (res.state === 'pending') return { pending: true, spendId: res.spend.id };
-    return { event: res.result as BoostEvent, balance: res.balance };
-  }
-
-  const balance = await spendPoints(sender, amount, input.room);
-  if (balance === null) throw new PointsBoostError(400, 'You do not have that many points.');
-  const event = pointsBoostEvent(input.room, sender, input.displayName, message, amount, recipient, minUsd);
-  try {
-    await publishBoost(input.room, event, lk);
-  } catch {
-    // Nothing reached the stream: give the points back.
-    await applyPointsNow(new Map([[sender, amount]]), 'refund', input.room).catch(() => undefined);
-    throw new PointsBoostError(503, 'The boost could not reach the stream. Your points are back.');
-  }
-  await recordSupport(sender, recipient, amount);
-  return { event, balance };
+  // The points are spent on the checker first (a 3SP burn, or the Mongo
+  // balance before the token); the boost goes out once that is paid, now or
+  // when Magi confirms it (lib/liveSpend.ts). Nothing reached the stream: the
+  // points come back. The checker counts them for the recipient's supporters.
+  const displayName = input.displayName?.slice(0, 64);
+  boostLk = lk;
+  const res = await liveSpend<BoostEvent>(
+    {
+      user: sender, amount, kind: 'boost', ref: input.room, room: input.room,
+      purpose: { message, recipient, minUsd, ...(displayName ? { displayName } : {}) },
+      ...(input.burnTx ? { burnTx: input.burnTx } : {}),
+    },
+    'boost',
+    { room: input.room, message, recipient, minUsd, ...(displayName ? { displayName } : {}) },
+  );
+  if (res.state === 'pending') return { pending: true, spendId: res.spendId };
+  return { event: res.result, balance: res.balance };
 }
+
+/** Where a points boost is published (tests hand processPointsBoost their own). */
+let boostLk: RoomServiceClient = roomService;
+
+// A paid points boost: put it on the stream. Nothing reached the stream: the
+// points come back (lib/liveSpend.ts).
+registerLiveEffect('boost', async (p, spend) => {
+  const room = String(p.room);
+  const event = pointsBoostEvent(
+    room, spend.user, typeof p.displayName === 'string' ? p.displayName : undefined, String(p.message), spend.amount,
+    String(p.recipient), Number(p.minUsd) || 0,
+  );
+  try {
+    await publishBoost(room, event, boostLk);
+  } catch {
+    throw new LiveEffectError('The boost could not reach the stream.', 503, 'unavailable');
+  }
+  return event;
+});
 
 function pointsBoostEvent(room: string, sender: string, displayName: string | undefined, message: string, amount: number, recipient: string, minUsd: number): BoostEvent {
   const usdAmount = Math.round((amount / POINTS_PER_HBD) * 1000) / 1000;
@@ -418,21 +429,6 @@ function pointsBoostEvent(room: string, sender: string, displayName: string | un
     ...(minUsd > 0 && usdAmount < minUsd ? { belowMinimum: true } : {}),
   };
 }
-
-// A confirmed points-boost burn: put the boost on the stream. A throw (the
-// stream is gone) refunds the points (lib/pointsToken.ts).
-registerSpendCompleter('boost', async (spend) => {
-  const p = spend.purpose;
-  if (p.type !== 'boost') throw new Error('Not a boost.');
-  const event = pointsBoostEvent(p.room, spend.user, p.displayName, p.message, spend.amount, p.recipient, p.minUsd);
-  try {
-    await publishBoost(p.room, event, roomService);
-  } catch {
-    throw new Error('The boost could not reach the stream.');
-  }
-  await recordSupport(spend.user, p.recipient, spend.amount);
-  return event;
-});
 
 let started = false;
 /**

@@ -17,6 +17,10 @@ async function load(env: Record<string, string> = {}) {
   vi.resetModules();
   for (const [k, v] of Object.entries(env)) vi.stubEnv(k, v);
   c = await import('../../src/lib/streamClips.js');
+  // The clip award goes to the points outbox: kept in memory here, so only
+  // the clips collection touches the fake Mongo.
+  const points = await import('../../src/lib/pointsClient.js');
+  points.setOutboxStore(points.memoryOutbox());
 }
 
 const input = (over: Record<string, unknown> = {}) => ({

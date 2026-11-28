@@ -15,8 +15,8 @@ vi.mock('../../src/lib/livekit.js', () => ({
 
 import { config } from '../../src/config.js';
 import {
-  activeSettings, discounted, emotesMembersOnly, forgetMembership, isMember, memberDiscountPct, memberLook, memberLooks,
-  membershipCheck, membershipsEnabled, resetMemberships, setMembershipsFetch,
+  activeSettings, forgetMembership, isMember, memberLook, memberLooks,
+  membershipsEnabled, resetMemberships, setMembershipsFetch,
 } from '../../src/lib/memberships.js';
 import { pollMembershipEvents, resetMemberAlerts } from '../../src/lib/memberAlerts.js';
 import { getBacklog, resetBacklogs, setBacklogStore } from '../../src/lib/chatBacklog.js';
@@ -89,7 +89,6 @@ describe('memberships client', () => {
     expect(membershipsEnabled()).toBe(false);
     expect(await memberLook('alice', 'fan')).toBeNull();
     expect(await activeSettings('alice')).toBeNull();
-    expect(await memberDiscountPct('alice', 'fan')).toBe(0);
     expect(calls).toEqual([]);
   });
 
@@ -120,8 +119,6 @@ describe('memberships client', () => {
     off = true;
     expect(await memberLook('alice', 'fan')).toBeNull();
     expect(await activeSettings('alice')).toBeNull();
-    expect(await memberDiscountPct('alice', 'fan')).toBe(0);
-    expect(await membershipCheck('alice', 'fan')).toBeNull();
     expect(await pollMembershipEvents()).toBe(0);
   });
 
@@ -147,28 +144,9 @@ describe('memberships client', () => {
     expect(s).toMatchObject({ enabled: true, shopDiscountPct: 50, color: '' });
     expect(s?.perks).toMatchObject({ emotes: false, chatOnly: false, polls: false });
     expect(await activeSettings('alice')).toMatchObject({ color: '#ff8800', badgeName: 'Crew', shopDiscountPct: 20 });
-    expect(await emotesMembersOnly('alice')).toBe(true);
-    expect(await emotesMembersOnly('carol')).toBe(false);
+    expect((await activeSettings('alice'))?.perks.emotes).toBe(true);
     settings.set('dave', { ...ALICE, enabled: false });
     expect(await activeSettings('dave')).toBeNull();
-  });
-
-  it('the shop discount: members only, never on your own channel, never below 1 point', async () => {
-    expect(await memberDiscountPct('alice', 'fan')).toBe(20);
-    expect(await memberDiscountPct('alice', 'bob')).toBe(0);
-    expect(await memberDiscountPct('alice', 'alice')).toBe(0);
-    expect(discounted(500, 20)).toBe(400);
-    expect(discounted(999, 25)).toBe(749);
-    expect(discounted(1, 50)).toBe(1);
-    expect(discounted(500, 0)).toBe(500);
-    expect(discounted(500, 80)).toBe(250);
-  });
-
-  it('membershipCheck reads the full answer, uncached', async () => {
-    expect(await membershipCheck('alice', 'fan')).toMatchObject({ member: true, months: 3, paidUntil: '2026-12-01T00:00:00Z' });
-    expect(await membershipCheck('alice', 'bob')).toMatchObject({ member: false });
-    await membershipCheck('alice', 'bob');
-    expect(calls.filter((c) => c.startsWith('/memberships/check'))).toHaveLength(3);
   });
 });
 

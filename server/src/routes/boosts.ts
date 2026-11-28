@@ -2,8 +2,8 @@ import type { FastifyPluginAsync } from 'fastify';
 import { config } from '../config.js';
 import { PointsBoostError, processBoostTransfer, processPointsBoost } from '../lib/boostListener.js';
 import { POINTS_BOOST_MIN, POINTS_PER_HBD } from '../lib/points.js';
-import { PointsSpendError, tokenConfigured, tokenInfo } from '../lib/pointsToken.js';
-import { sendSpendError, sendSpendPending } from './pointsToken.js';
+import { PointsSpendError } from '../lib/pointsClient.js';
+import { sendSpendError, sendSpendPending } from './pointsProxy.js';
 import { requireAuth } from '../middleware/requireAuth.js';
 import { checkBan } from '../middleware/checkBan.js';
 import { listBoostLedger } from '../lib/boostLedger.js';
@@ -62,7 +62,7 @@ export const boostRoutes: FastifyPluginAsync = async (fastify) => {
       platformAccount: config.BOOST_PLATFORM_ACCOUNT,
       feePercent: config.BOOST_PLATFORM_FEE_PERCENT,
       // Boosts paid with channel points (no money, no wallet needed).
-      points: { min: POINTS_BOOST_MIN, perHbd: POINTS_PER_HBD, ...(tokenConfigured() ? { token: tokenInfo() } : {}) },
+      points: { min: POINTS_BOOST_MIN, perHbd: POINTS_PER_HBD },
     });
   });
 

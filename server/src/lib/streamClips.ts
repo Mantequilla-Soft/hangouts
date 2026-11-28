@@ -11,7 +11,7 @@
 import { MongoClient, type Collection } from 'mongodb';
 import { randomBytes } from 'node:crypto';
 import { config } from '../config.js';
-import { awardPoints } from './pointsAwards.js';
+import { sendAwards } from './points.js';
 
 export type ClipSource = 'viewer' | 'host' | 'auto';
 /** `ready`: the MP4 is there. `pending`: a stream without the Pro DVR; the clip
@@ -181,8 +181,9 @@ export async function registerClip(input: {
   };
   await store.insert(clip);
   // 10 points for clipping someone else's stream (at most 5 a day).
-  if (input.source === 'viewer' && input.clipper && input.host && !input.unavailable) {
-    void awardPoints([{ id: `clip:${clip.id}`, user: input.clipper, kind: 'clip', ref: input.host }]).catch(() => undefined);
+  if (input.source === 'viewer' && input.clipper && input.host && !input.unavailable
+    && input.clipper.toLowerCase() !== input.host.toLowerCase()) {
+    void sendAwards([{ id: `clip:${clip.id}`, user: input.clipper, kind: 'clip', ref: input.host }]).catch(() => undefined);
   }
   return { clip };
 }
