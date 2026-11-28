@@ -138,6 +138,17 @@ export const KINDS = {
     from: 'checker', id: re(`challenge:(${WEEK}):((${U})/${PERMLINK})`), points: 200,
     check: (c) => (mine(c, c.m[3]) ? { ref: c.m[2] } : 'invalid'),
   },
+  // The week's Shorts challenge winner (the approved entry with the most
+  // unique watch time); to its author. `challengewin:<week>` pays one winner
+  // a week (the post in `ref`); ties use `challengewin:<week>:<author>/<permlink>`.
+  challengewin: {
+    from: 'checker', id: re(`challengewin:(${WEEK})(?::((${U})/${PERMLINK}))?`), points: 100,
+    check: (c) => {
+      const post = c.m[2] ?? c.ref;
+      if (!post || !POST_RE.test(post) || !mine(c, author(post))) return 'invalid';
+      return { ref: post };
+    },
+  },
   // A collab of 10+ minutes, to each host, once per pair per day:
   // collab:<day>:<a>+<b>:<user> with a < b; ref = the other host.
   collab: {

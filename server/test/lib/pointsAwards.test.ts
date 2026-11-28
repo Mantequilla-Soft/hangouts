@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { KIND_CODE, PRIVATE_REF_KINDS } from '../../src/lib/pointsLog.js';
 import { config } from '../../src/config.js';
 import { POINTS_START, applyPointsNow, earnForChat, flushPoints, memoryPointsStore, resetPointsEarning, setPointsStore } from '../../src/lib/points.js';
 import { encodePointsLog, memoryLedgerStore, setLedgerStore } from '../../src/lib/pointsLedger.js';
@@ -204,6 +205,30 @@ describe('the checker kinds', () => {
     expect(ledger.rows.find((r) => r.kind === 'remixed')?.ref).toBe('alice/my-video');
   });
 
+  it('challengewin: 100 to the week\'s winner, once per week id; ties by post; ref = the post', async () => {
+    expect(await pay([
+      { id: 'challengewin:2026-W48', user: 'alice', kind: 'challengewin', ref: 'alice/my-short' },
+      { id: 'challengewin:2026-W48', user: 'bob', kind: 'challengewin', ref: 'bob/other-short' },
+      { id: 'challengewin:2026-W48:bob/tied-short', user: 'bob', kind: 'challengewin' },
+      { id: 'challengewin:2026-W48:bob/tied-short', user: 'bob', kind: 'challengewin' },
+    ])).toEqual(['ok:100', 'already', 'ok:100', 'already']);
+    expect(ledger.rows.filter((r) => r.kind === 'challengewin').map((r) => `${r.user}:${r.ref}`))
+      .toEqual(['alice:alice/my-short', 'bob:bob/tied-short']);
+    // The entry must be the winner's own, and the first form needs the post.
+    expect(await pay([
+      { id: 'challengewin:2026-W49', user: 'alice', kind: 'challengewin', ref: 'bob/short' },
+      { id: 'challengewin:2026-W49', user: 'alice', kind: 'challengewin' },
+      { id: 'challengewin:2026-W49:bob/short', user: 'alice', kind: 'challengewin' },
+      { id: 'challengewin:2026-49', user: 'alice', kind: 'challengewin', ref: 'alice/x' },
+    ])).toEqual(['invalid', 'invalid', 'invalid', 'invalid']);
+    expect(awardsConfig().challengewin).toBe(100);
+    expect(EXTERNAL_KINDS).toContain('challengewin');
+    // On the chain log as `cw`, with its ref (like `challenge`); no code used twice.
+    expect(KIND_CODE.challengewin).toBe('cw');
+    expect(PRIVATE_REF_KINDS.has('challengewin')).toBe(false);
+    expect(new Set(Object.values(KIND_CODE)).size).toBe(Object.keys(KIND_CODE).length);
+  });
+
   it('vodtime and listen: 2 a minute, at most 120 a day; units are needed', async () => {
     expect(await pay([
       { id: 'vodtime:alice:2026-11-25', user: 'alice', kind: 'vodtime', units: 30 },
@@ -363,7 +388,7 @@ describe('the ledger and the chain', () => {
     expect(c.finish).toEqual({ amount: 5, perDay: 10 });
     expect(c.streak).toEqual({ amounts: { 7: 20, 30: 100 } });
     expect(c.followers).toEqual({ amounts: { 10: 100, 100: 500, 1000: 2000 } });
-    expect(Object.keys(c)).toHaveLength(32);
+    expect(Object.keys(c)).toHaveLength(33);
   });
 });
 
