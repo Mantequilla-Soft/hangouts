@@ -97,72 +97,76 @@ the VOD can replay them.
 ## Polls, predictions and points
 
 One poll or prediction runs per room at a time. A poll has 2 to 4 options and one
-vote per Hive account. A prediction has 2 outcomes; viewers stake channel points
-(not money, start balance `POINTS_START` = 1000) and winners split the pot.
+vote per Hive account. A prediction has 2 outcomes; viewers stake 3Speak Points
+(not money) and winners split the pot.
 
-Points are ONE balance per Hive account across all streams (`lib/points.ts`).
-The server counts what earns them: watching a live stream 10 a minute (signed-in
-and connected, WebRTC or HLS, once per account), chat 1 a word (at most 20 a
-message and 50 a minute), streaming 100 a minute while live with an audience
-(watching stops paying at 1,200 a day and streaming at 6,000 a day, UTC,
-`POINTS_WATCH_PER_DAY` / `POINTS_STREAM_PER_DAY`; points info `earn` says
-`watchPerDay` and `streamPerDay`), a raid 500 to the raider and a full-time battle 500 to both hosts (once an hour
-per pair), a boost 100 plus 100 per HBD (at most 2,000). They are spent on
-prediction stakes and on boosts paid with points
-(`POST /rooms/:name/boosts/points`, at least `POINTS_BOOST_MIN`; 10,000 points
-count as 1 HBD for the alert size and the host's minimum; the points are gone,
-nobody is paid, and they count toward no goal or battle). A balance untouched
-for `POINTS_TTL_DAYS` (90) starts again at `POINTS_START`, as an `expire`
-movement of its own (in the history and on the chain).
+**3Speak Points are the checker's** (its `services/points`: balances, the
+ledger and the chain log, the 3SP token, awards, quests, the shop, promotions,
+transfers, memberships paid with points). This server only counts what happens
+in a live room and talks to the checker (`lib/pointsClient.ts`, env
+`POINTS_API_URL` + `POINTS_INTERNAL_SECRET`, header `x-points-internal`):
 
-Every movement is a row in `points-ledger` (the wallet history) and, batched
-every `POINTS_BATCH_MIN` (5) minutes, a custom_json `3speak_points` on Hive
-signed by `POINTS_LOG_ACCOUNT` (@threespeak-pro):
-`{"v":1,"at":<unix s>,"m":[[user, delta, kind, dt, ref?]]}` with kind `w`
-watch, `s` stream, `c` chat, `r` raid, `t` battle, `b` boost, `x` spent on a
-points boost, `f` refund, `p` prediction, `e` expire (back to the start), `l` login, `k` rank, `m` remix,
-two letters for the later award kinds (`lib/pointsLog.ts` KIND_CODE), and `dt` seconds after `at`. Watching
-and chat name no stream (viewing history stays private), and the awards for
-watching, tagging, voting, clipping and tipping (`finish`, `premiere`,
-`playlist`, `tag`, `pollvote`, `clip`, `tip`) keep their ref in the wallet
-history only. With the 3SP token the log changes id at the airdrop: movements
-from before it stay `3speak_points` (replayed with `npm run points:replay`
-they give exactly the airdropped balances), movements after it are
-`3sp_points` (same format), and between setting `POINTS_TOKEN_CONTRACT` and
-the airdrop nothing new is logged, so no movement is ever counted twice. The ways to earn beyond watching, chat and streaming are awards
-(`lib/pointsAwards.ts`): each has an id that pays once, the amounts and limits
-are this server's, and every earning pays x2 inside a double-points window
-(`POINTS_DOUBLE_WEEKENDS`, `POINTS_DOUBLE_WINDOWS`). Points also promote a
-3Speak video (Discover #1, `POST /points/promote`): the checker says whether it
-can be promoted and for how many days (`GET /promote/eligible/:author/:permlink`)
-and books it (`PUT /promote/points`, `POINTS_AWARD_SECRET`, once per spend id;
-network errors and 5xx are tried again, a refusal refunds). The spend's ref is
-`promote:<author>/<permlink>`. Points can be sent to another account
-(`POST /points/transfer`, `lib/pointsTransfer.ts`), also as a tip on one of
-the receiver's posts (`post`): with the token on it is a Magi `transfer` in the
-same spend flow as a burn, and both sides get a `transfer` row marked `chain`
-(never minted or burned again). Not an earning: never doubled. `npm run
-points:replay` (server) rebuilds every balance from the chain alone. Every change is broadcast on the `poll` data topic, at most about once a second.
+- **Earnings** (`lib/points.ts`, `lib/pointsStreamAwards.ts`): watching a live
+  stream 10 a minute (signed-in and connected, WebRTC or HLS, once per
+  account), chat 1 a word (at most 20 a message and 50 a minute), streaming 100
+  a minute while live with an audience, a raid 500 to the raider and a
+  full-time battle 500 to both hosts (once an hour per pair), a boost paid in
+  HBD 100 plus 100 per HBD (at most 2,000), and the live awards (collab, watch
+  party, peak10, first stream, clip, poll vote, raided, a scheduled event
+  started on time). They are summed per account and kind for
+  `POINTS_BATCH_MIN` (5) minutes and sent as rows with a stable id to
+  `POST /points/internal/earn`, through an outbox (`points-earn-outbox`) that
+  keeps every row until the checker answered for it, so a checker that is down
+  loses nothing and a resend pays nothing twice. The checker applies the daily
+  caps, double points and the award amounts and limits; watch rows carry their
+  minutes (`units`) for its live-watching quest. Watching and chat name no
+  stream (viewing history stays private).
+- **Spends in the room** (`lib/liveSpend.ts`): a points boost
+  (`POST /rooms/:name/boosts/points`, at least `POINTS_BOOST_MIN`; 10,000
+  points count as 1 HBD for the alert size and the host's minimum; nobody is
+  paid and it counts toward no goal or battle) and a prediction stake are spent
+  on the checker first (`POST /points/internal/spend` with this server's id, so
+  a retry is the same spend), and the room effect plays only once they are
+  paid, then `POST /points/internal/complete` (the checker counts the points
+  for the channel's supporters there). When the effect cannot happen the points
+  come back (`POST /points/internal/refund`). A burn still waiting for Magi
+  answers 202 and is followed here (`points-live-waiting`, so a restart picks
+  it up); the checker gives back a paid live spend nobody completed within ten
+  minutes. A prediction is settled on the checker (`POST /points/internal/settle`:
+  the winners split the pot of its stakes, a cancelled or lapsed one gives every
+  stake back), and the running predictions are reported every minute
+  (`POST /points/internal/polls-live`) so the checker gives back the stakes of
+  one a restart lost.
+- **Everything else** (balance, wallet, history, daily sign-in, awards config,
+  quests, notifications, promote, transfer, the shop, memberships paid with
+  points) is a thin proxy (`routes/pointsProxy.ts`): the same method, path,
+  query and body go to the checker's own route with `x-points-internal` and
+  `x-points-user` (this server's session account; bans checked here first),
+  and its answer comes back as it is. The answers are the checker's (its
+  routes keep the shapes listed below). `GET /points/spends/:id` also says
+  `sent` for a live spend whose effect has not played yet, and carries the
+  boost once it has. Checker down: 503 `code: 'unavailable'`.
+
+Every poll change is broadcast on the `poll` data topic, at most about once a second.
 
 | Route | Auth | Body | Answer |
 |---|---|---|---|
 | `GET /rooms/:name/polls/active` | optional session, 60/min | | `{ poll \| null, myVote?, myStake?, balance? }` |
 | `GET /rooms/:name/polls` | none, 30/min | | `{ polls }`, finished polls of the stream (kept a year, for the VOD). |
-| `GET /points` | session, 30/min | | `{ balance }` |
-| `GET /users/:account/points` | none, 60/min | | `{ account, balance, expiresAt, start, ttlDays, earn, boostMin }`, for a wallet or profile page. |
-| `GET /users/:account/points/history` | none, 60/min | `?before=<ms>&limit=` | `{ account, items: [{ id, delta, kind, ref?, at, tx }], next }`, newest first. |
-| `GET /points/:channel` | session, 30/min | | `{ channel, balance }`, the same global balance (older clients). |
+| `GET /points` | session, 30/min, proxied | | `{ balance }` |
+| `GET /users/:account/points` | none, 60/min, proxied | | `{ account, balance, expiresAt, start, ttlDays, earn, boostMin }`, for a wallet or profile page. |
+| `GET /users/:account/points/history` | none, 60/min, proxied | `?before=<ms>&limit=` | `{ account, items: [{ id, delta, kind, ref?, at, tx }], next }`, newest first. |
+| `GET /points/:channel` | session, 30/min, proxied | | `{ channel, balance }`, the same global balance (older clients). |
 | `POST /rooms/:name/boosts/points` | session+ban, 10/min | `{ amount*, message*, displayName?, recipient? }` | 201 `{ boost, balance }`; 400 too few points or below the minimum, 403 own stream, 409 boosts off. |
-| `POST /points/daily` | session, 10/min | | `{ awarded, points, balance }`: the day's sign-in point, and on the first sign-in of a day the `streak`, `week5` and `anniv` awards. |
-| `GET /points/notifications` | session, 60/min | `?limit=` (1..50, default 30) | `{ items: [{ id, kind, points, count, kinds?, from?, ref?, at }] }`: the signed-in account's earnings of the last 30 days for 3Speak's notification bell, newest first (`lib/pointsNotify.ts`). Positive ledger rows only (no spends, no `expire`). The quiet kinds (watch, chat, stream, login, vodtime, listen, first5) are one item per UTC day, kind `activity`, id `activity:<YYYY-MM-DD>`, `kinds: { <kind>: points }`; each incoming `transfer` is its own item (the ledger row id, `from` the sender); every other kind is one item per UTC day (id `<kind>:<YYYY-MM-DD>`, `ref` when it is one row). `at` (ISO) is the item's newest row; what was seen is kept by the checker, not here. 400 not a Hive account. |
-| `POST /points/awards` | `x-points-award-secret`, 30/min | `{ awards*: [{ id*, user*, kind*, ref?, units? }] }` (max 200) | `{ results: [{ id, awarded: true, points } \| { id, awarded: false, reason }] }`, reason `invalid`, `account`, `own`, `banned`, `already`, `limit` or `error`. `kind` is one of the checker's kinds (rank, remix, first5, vodtime, finish, listen, premiere, playlist, first, reach, storystreak, challenge, challengewin, premheld, tag, reply, community, tip, remixed, followers, referral); `units` (integer >= 0) is minutes for vodtime and listen, milli-HBD for tip. 404 without `POINTS_AWARD_SECRET`. |
-| `GET /points/awards/config` | none, cached 300 s | | `{ login, rank, remix, remixPerDay, kinds: { <kind>: amount \| { amount?, perUnit?, maxPerDay?, perDay?, maxEver?, perHbd?, max?, minViewers?, amounts? } }, double: { factor }, quests: { points, perWeek }, transfer: { min, max }, memberships }` (`transfer`: this server sends points between accounts; `memberships`: true when channel memberships are on here, `MEMBERSHIPS_API_URL` and `SUBS_CONTRACT_ID` set) |
-| `GET /points/events` | none, cached 60 s | | `{ double: { active, until?, next? } }` (ISO times). |
-| `GET /points/quests` | none, 60/min | `?user=<account>*` | `{ week: 'YYYY-Www', quests: [{ id, kind, target, progress, done, points: 300, title_key }] }`; a done quest not paid yet pays on this read. 400 not a Hive account. |
-| `POST /points/pwa` | session, 5/min | | 200 `{ awarded: true, points: 50, balance }`; 409 claimed already. Once ever, claimed by the installed app. |
-| `GET /points/promote/quote` | none, cached 300 s | | `{ per24h, maxDays: 7, enabled }`: what promoting a 3Speak video costs (`PROMOTE_POINTS_PER_24H`, 5,000 a day); `enabled` while `POINTS_AWARD_SECRET` is set. |
-| `POST /points/promote` | session+ban, 10/min | `{ author*, permlink*, days*: 1..7, burnTx? }` | 201 `{ promotedUntil, balance }`; 202 `{ pending, spendId }` (poll `GET /points/spends/:id`, which then carries `promotedUntil`); 400 `code: 'too_long', maxDays` or `'insufficient'`; 409 `code: 'ineligible', reason` (the checker's), or `'failed'` when the checker turned the booking down ("Your points are back."); 428 `code: 'sign', op`; 503 checker unreachable; 404 without `POINTS_AWARD_SECRET`. |
-| `POST /points/transfer` | session+ban, 10/min | `{ to*, amount*: 1..10,000,000, post?: '<to>/<permlink>', burnTx? }` | 201 `{ balance, to, amount }`; 202 `{ pending, spendId }`; 400 `code: 'invalid'` (yourself, no such account, a tip not to the post's author) or `'insufficient'`; 428 `code: 'sign', op` (the Magi `transfer` for the wallet); 503 Hive or Magi unreachable. |
+| `POST /points/daily` | session, 10/min, proxied | | `{ awarded, points, balance }`: the day's sign-in point, and on the first sign-in of a day the `streak`, `week5` and `anniv` awards. |
+| `GET /points/notifications` | session, 60/min, proxied | `?limit=` (1..50, default 30) | `{ items: [{ id, kind, points, count, kinds?, from?, ref?, at }] }`: the signed-in account's earnings of the last 30 days for 3Speak's notification bell, newest first (the checker's notify.js). Positive ledger rows only (no spends, no `expire`). The quiet kinds (watch, chat, stream, login, vodtime, listen, first5) are one item per UTC day, kind `activity`, id `activity:<YYYY-MM-DD>`, `kinds: { <kind>: points }`; each incoming `transfer` is its own item (the ledger row id, `from` the sender); every other kind is one item per UTC day (id `<kind>:<YYYY-MM-DD>`, `ref` when it is one row). `at` (ISO) is the item's newest row; what was seen is kept by the checker, not here. 400 not a Hive account. |
+| `GET /points/awards/config` | none, cached 300 s, proxied | | `{ login, rank, remix, remixPerDay, kinds: { <kind>: amount \| { amount?, perUnit?, maxPerDay?, perDay?, maxEver?, perHbd?, max?, minViewers?, amounts? } }, double: { factor }, quests: { points, perWeek }, transfer: { min, max }, memberships }` (`transfer`: points can be sent between accounts; `memberships`: true when the checker takes memberships paid with points) |
+| `GET /points/events` | none, cached 60 s, proxied | | `{ double: { active, until?, next? } }` (ISO times). |
+| `GET /points/quests` | none, 60/min, proxied | `?user=<account>*` | `{ week: 'YYYY-Www', quests: [{ id, kind, target, progress, done, points: 300, title_key }] }`; a done quest not paid yet pays on this read. 400 not a Hive account. |
+| `POST /points/pwa` | session, 5/min, proxied | | 200 `{ awarded: true, points: 50, balance }`; 409 claimed already. Once ever, claimed by the installed app. |
+| `GET /points/promote/quote` | none, cached 300 s, proxied | | `{ per24h, maxDays: 7, enabled }`: what promoting a 3Speak video costs (`PROMOTE_POINTS_PER_24H`, 5,000 a day); `enabled` while the checker takes promotions. |
+| `POST /points/promote` | session+ban, 10/min, proxied | `{ author*, permlink*, days*: 1..7, burnTx? }` | 201 `{ promotedUntil, balance }`; 202 `{ pending, spendId }` (poll `GET /points/spends/:id`, which then carries `promotedUntil`); 400 `code: 'too_long', maxDays` or `'insufficient'`; 409 `code: 'ineligible', reason` (the checker's), or `'failed'` when the checker turned the booking down ("Your points are back."); 428 `code: 'sign', op`; 503 checker unreachable. |
+| `POST /points/transfer` | session+ban, 10/min, proxied | `{ to*, amount*: 1..10,000,000, post?: '<to>/<permlink>', burnTx? }` | 201 `{ balance, to, amount }`; 202 `{ pending, spendId }`; 400 `code: 'invalid'` (yourself, no such account, a tip not to the post's author) or `'insufficient'`; 428 `code: 'sign', op` (the Magi `transfer` for the wallet); 503 Hive or Magi unreachable. |
 | `POST /rooms/:name/polls` | session+ban, host, 20/5 min | `{ kind?: 'poll'\|'prediction', question*, options*, durationSec*, membersOnly? }` | 201 `{ poll }`. Polls run 15 to 600 s, predictions up to 1800 s. `membersOnly`: only the channel's members vote or stake (`poll.membersOnly: true`); 409 `code: 'perk_off'` unless the channel's memberships have `perks.polls`. |
 | `POST /rooms/:name/polls/:id/vote` | session+ban, 20/min | `{ option* }` | `{ poll, myVote }`; 403 `code: 'members_only'` on a members-only poll for a non-member. |
 | `POST /rooms/:name/polls/:id/stake` | session+ban, 20/min | `{ option*, amount* }` | `{ poll, myStake, balance }`; 403 `code: 'members_only'` as for votes. |
@@ -174,22 +178,29 @@ points:replay` (server) rebuilds every balance from the chain alone. Every chang
 
 ## Points shop
 
-Every other way to spend 3Speak Points goes through one buy route
-(`POST /points/shop/buy`, `lib/pointsShop.ts`): the item checks the request
-and names its price, the points are paid (the Mongo balance, or a Magi burn
-with purpose `shop` once the token is live), then the item happens. If it
-cannot, the points come back ("Your points are back."). The spend's ref is
-`shop:<item>:<what>`. Some items are held: paid now, decided later (a host
-accepts a suggested poll, a creator delivers a requested video, the spotlight
-auction closes). A held order is finished once: done (the points stay spent,
-or are paid to the host or creator as `payout`, never doubled) or refunded;
-one nobody decided on in time comes back (the shop sweep, every minute).
-Points spent on someone's channel (shop orders with a channel, points boosts,
-transfers and points tips) add up per month in `points-support`: the channel's
-top supporters, its supporter badge (all months, `SHOP_SUPPORTER_MIN`, 10,000)
-and the monthly board of who spent most on others.
+The shop is the checker's (its `services/points/shop*.js`): `POST /points/shop/buy`
+and every other shop route below are proxied (see above), for the live items
+too. What a live item does IN the room is this server's (`lib/liveShop.ts`,
+`routes/liveShop.ts`): the checker asks, with `x-points-internal`,
 
-Items (prices change with `SHOP_<NAME>` in the env):
+- `GET /points-live/rooms/:name`: 200 `{ host, readAloud?: false }` when the
+  room is live (`readAloud: false` when the host set
+  `boost.alerts.readAloud: false`), 404 otherwise (and without the secret);
+- `POST /points-live/effect` `{ actions: [...] }` (at most 20), run in order:
+  `{ do: 'line', room, line }` a system chat line (backlog too),
+  `{ do: 'send', room, topic, data, required? }` room data on `chat`, `boost`,
+  `poll`, `rewards` or `bounty` (503 when a `required` one did not reach the
+  room: the checker refunds), `{ do: 'pin', room, pin }` the room's
+  `pinnedChat`, `{ do: 'extra', user, extraMs }` bought stream minutes for a
+  running OBS stream. 400 for anything else.
+
+Hosts handle what viewers bought in their room here (suggested polls, the
+reward queue, bounties): the host check is this server's, the orders are read
+and finished on the checker (`/points/internal/shop/*`). Bought stream minutes
+for the free cap come from `GET /points/internal/stream-extra?user=` (0 when
+the checker cannot say).
+
+Items (the checker's; prices change with `SHOP_<NAME>` in its env):
 
 | Item | Price | Fields | What happens |
 |---|---|---|---|
@@ -212,70 +223,56 @@ Items (prices change with `SHOP_<NAME>` in the env):
 | `premierefront` | 500 | `owner*, permlink*` | Checker: your name in the premiere's front row. |
 | `encode` | 5,000 | `author*` (you), `permlink*` | Checker: your waiting video encodes first. |
 
-The checker items ask `GET <CHECKER_URL>/points/grant/check` first (a refusal
-costs nothing: 409 with the checker's code), then book `PUT /points/grant`
-(`x-points-award-secret`, once per spend id; network errors and 5xx are tried
-again, a refusal refunds). Without `POINTS_AWARD_SECRET` they, and the
-spotlight, are off.
+Prices and items are the checker's (`SHOP_<NAME>` there).
 
 | Route | Auth | Body | Answer |
 |---|---|---|---|
-| `GET /points/shop` | none, cached 300 s | | `{ items: { <item>: { enabled, price?, min?, max?, ... } }, stickers, cosmetics: { <id>: { kind, price } }, supporterMin }` |
-| `POST /points/shop/buy` | session+ban, 20/min | `{ item*, burnTx?, ...the item's fields }` | 201 `{ order, balance }` (`order.status` `done` or `held`, `order.result`); 202 `{ pending, spendId, orderId }` (poll `GET /points/spends/:id`, which then carries `order`); 400 `invalid` or `insufficient`; 403, 404 (no such item, off, stream not live), 409 (the item's code, or "Your points are back."), 429 a limit; 428 `code: 'sign', op`. |
-| `GET /points/shop/orders` | session | `?item=` | `{ orders }`, your last 50. |
-| `GET /points/shop/orders/:id` | session | | `{ order }`; 404 not yours. |
+| `GET /points/shop` | none, cached 300 s, proxied | | `{ items: { <item>: { enabled, price?, min?, max?, ... } }, stickers, cosmetics: { <id>: { kind, price } }, supporterMin }` |
+| `POST /points/shop/buy` | session+ban, 20/min, proxied | `{ item*, burnTx?, ...the item's fields }` | 201 `{ order, balance }` (`order.status` `done` or `held`, `order.result`); 202 `{ pending, spendId, orderId }` (poll `GET /points/spends/:id`, which then carries `order`); 400 `invalid` or `insufficient`; 403, 404 (no such item, off, stream not live), 409 (the item's code, or "Your points are back."), 429 a limit; 428 `code: 'sign', op`. |
+| `GET /points/shop/orders` | session, proxied | `?item=` | `{ orders }`, your last 50. |
+| `GET /points/shop/orders/:id` | session, proxied | | `{ order }`; 404 not yours. |
 | `GET /rooms/:name/poll-suggestions` | none | | `{ suggestions: [{ id, from, question, options, at }] }` |
 | `POST /rooms/:name/poll-suggestions/:id/accept\|reject` | session, host or mod, 30/min | `{ durationSec? }` (15..600, default 60) | accept 201 `{ poll }`; reject `{ ok }` (refunded). |
-| `GET /channels/:owner/rewards` | none, cached 30 s | | `{ rewards: [{ id, title, cost, prompt, enabled }] }` |
-| `PUT /channels/rewards` | session+ban, 20/min | `{ rewards*: [{ id?, title*, cost*: 100..1,000,000, prompt?, enabled? }] }` (12 at most) | `{ rewards }`, your channel's, saved whole. |
+| `GET /channels/:owner/rewards` | none, cached 30 s, proxied | | `{ rewards: [{ id, title, cost, prompt, enabled }] }` |
+| `PUT /channels/rewards` | session+ban, 20/min, proxied | `{ rewards*: [{ id?, title*, cost*: 100..1,000,000, prompt?, enabled? }] }` (12 at most) | `{ rewards }`, your channel's, saved whole. |
 | `GET /rooms/:name/rewards/queue` | session, host or mod | | `{ queue: [{ id, from, rewardId, title, cost, input?, at }] }` |
 | `POST /rooms/:name/rewards/:id/done\|refund` | session, host or mod, 60/min | | `{ ok }` |
 | `GET /rooms/:name/bounties` | none | | `{ bounties: [{ id, text, total, backers, createdBy, ... }] }`, open ones. |
 | `POST /rooms/:name/bounties/:id/done\|decline` | session, host, 30/min | | `{ bounty }` |
-| `GET /points/stream-extra` | session | | `{ extraMs }`, bought for today's streams. |
-| `GET /points/streak` | session | | `{ run, today, missed: ['YYYY-MM-DD'], freezesLeft, perMonth }` |
-| `GET /points/audio-grants` | session | | `{ grants: [{ extraSeconds, expiresAt }] }` |
-| `GET /users/:account/cosmetics` | none, cached 60 s | | `{ owned, equipped: { color?, badge?, frame?, theme? }, stickers: [channel] }` |
-| `PUT /points/cosmetics` | session+ban, 30/min | `{ color?, badge?, frame?, theme? }` (an id you own, or null) | the same as above, yours. |
-| `GET /channels/:owner/supporters` | none, cached 60 s | `?month=YYYY-MM` | `{ month, top: [{ user, points }], badges: [user], min }` |
-| `GET /points/supporters` | none, cached 300 s | `?month=YYYY-MM` | `{ month, top: [{ user, points, channels }] }`, who spent most on others. |
-| `GET /points/requests` | session | `?role=from\|creator` | `{ requests: [{ id, from, creator, text, points, state, permlink?, at, until? }] }` |
-| `GET /channels/:owner/requests` | none, cached 60 s | | `{ requests }`, open and delivered ones. |
-| `POST /points/requests/:id/deliver\|decline\|approve\|cancel` | session+ban, 30/min | `{ permlink }` (deliver) | `{ request }`; 403 not yours to do, 409 the wrong state. |
-| `GET /points/spotlight` | optional session | | `{ week, endsAt, min, step, top: { bid, user, author, permlink, mine } \| null }` |
+| `GET /points/stream-extra` | session (the OBS dock's too), proxied | | `{ extraMs }`, bought for today's streams. |
+| `GET /points/streak` | session, proxied | | `{ run, today, missed: ['YYYY-MM-DD'], freezesLeft, perMonth }` |
+| `GET /points/audio-grants` | session, proxied | | `{ grants: [{ extraSeconds, expiresAt }] }` |
+| `GET /users/:account/cosmetics` | none, cached 60 s, proxied | | `{ owned, equipped: { color?, badge?, frame?, theme? }, stickers: [channel] }` |
+| `PUT /points/cosmetics` | session+ban, 30/min, proxied | `{ color?, badge?, frame?, theme? }` (an id you own, or null) | the same as above, yours. |
+| `GET /channels/:owner/supporters` | none, cached 60 s, proxied | `?month=YYYY-MM` | `{ month, top: [{ user, points }], badges: [user], min }` |
+| `GET /points/supporters` | none, cached 300 s, proxied | `?month=YYYY-MM` | `{ month, top: [{ user, points, channels }] }`, who spent most on others. |
+| `GET /points/requests` | session, proxied | `?role=from\|creator` | `{ requests: [{ id, from, creator, text, points, state, permlink?, at, until? }] }` |
+| `GET /channels/:owner/requests` | none, cached 60 s, proxied | | `{ requests }`, open and delivered ones. |
+| `POST /points/requests/:id/deliver\|decline\|approve\|cancel` | session+ban, 30/min, proxied | `{ permlink }` (deliver) | `{ request }`; 403 not yours to do, 409 the wrong state. |
+| `GET /points/spotlight` | optional session, proxied | | `{ week, endsAt, min, step, top: { bid, user, author, permlink, mine } \| null }` |
 
 ## Channel memberships
 
-The checker is the source of truth (`MEMBERSHIPS_API_URL`, its `/memberships/*`
-routes, cached 60 s). Empty = off: no member data, everything as before. A
-member of a room's channel (its host) chats with the channel's member colour
-(it wins over a bought colour in that room) and a badge with their months; the
-host can make the chat and single polls members-only; a channel with member
-emotes (`perks.emotes`) does not sell its sticker set to non-members (members
-have it); the channel's fixed-price shop items cost `shopDiscountPct` less for
-members (the order carries `fullPrice` and `discountPct`); a new member gets a
+The checker is the source of truth. This server reads its `/memberships/*`
+routes (`MEMBERSHIPS_API_URL`, cached 60 s; empty = off: no member data,
+everything as before) for the live room: a member of a room's channel (its
+host) chats with the channel's member colour (it wins over a bought colour in
+that room) and a badge with their months; the host can make the chat and single
+polls members-only; a new member gets a
 `system: { kind: 'member', from, badge?, months }` line in the channel's live
 rooms when `perks.newMemberAlert` is on.
 
-Paying with points needs the 3SP token live and `SUBS_CONTRACT_ID`: the user's
-token `approve` (spender `contract:<subs>`) and then subs `pay_offer`, both
-signed by `POINTS_SPEND_SIGNER_POSTING_KEY` under the user's posting authority.
-Without it, a 428 `{ code: 'sign', op, txField, step }` asks the wallet to sign:
-`txField: 'approveTx'` first, then (sent again with it) `txField: 'payTx'`.
-The creator's points follow what the contract answered: a one-time pay and the
-first interval of a new or reactivated membership go to the creator at once; a
-top-up waits in the contract. A keeper (`POINTS_MEMBERSHIP_COLLECT_MIN`, default
-60) runs `collect_subscriptions` for the offers of `GET /memberships/channels`
-as `POINTS_LOG_ACCOUNT` and credits creators with what the indexed `ocb` events
-of that run paid (`OKI_HASURA_URL`), only when the offer's provider is the channel.
+What a channel offers, member emotes, the member shop discount and paying for a
+membership, a paid playlist or a post with points are the checker's: the routes
+below marked proxied go there (see above) and answer as the checker does.
 
 | Route | Auth | Body | Answer |
 |---|---|---|---|
-| `GET /channels/:owner/membership` | optional session, 60/min | | `{ enabled: false }`, or `{ enabled: true, channel, color, badgeName, perks, shopDiscountPct, offers: [{ offerId, asset, intervals, points }], you: { member, look, discountPct } \| null }` |
+| `GET /channels/:owner/membership` | optional session, 60/min, proxied | | `{ enabled: false }`, or `{ enabled: true, channel, color, badgeName, perks, shopDiscountPct, offers: [{ offerId, asset, intervals, points }], you: { member, look, discountPct } \| null }` |
 | `PUT /rooms/:name/members-only` | session+ban, host, 20/min | `{ chat* }` | `{ membersOnlyChat }` (room metadata `membersOnlyChat`); 409 `code: 'perk_off'` without `perks.chatOnly`; 404 `code: 'off'`. |
-| `POST /points/memberships/join` | session+ban, 10/min | `{ channel*, offerId*, interval*, approveTx?, payTx? }` | 201 `{ payment, balance, message }`; 202 `{ pending, spendId }` (poll `GET /points/spends/:id`, ids `mp-`, `type: 'membership'`); 409 `code: 'token_required'` while the token is off, `'not_points'`, `'busy'`, `'used'`; 400 `'invalid'`, `'own'`, `'insufficient'`; 404 `'not_found'`, `'no_offer'`, `'off'`; 428 `code: 'sign'`. |
-| `POST /points/playlists/buy` | session+ban, 10/min | `{ channel*, playlistId*, approveTx?, payTx? }` | as above (`type: 'playlist'`; the price is the one in the channel's `paidPlaylists`), plus 403 `code: 'members_only', channel, join: true` for non-members and 409 `'already_bought'` (checker `GET /memberships/purchases`). |
-| `POST /points/posts/buy` | session+ban, 10/min | `{ author*, permlink*, approveTx?, payTx? }` | as above (`type: 'post'`, `author`, `permlink`): one members-only post its author sells once (checker `GET /memberships/posts/:author/:permlink`), for anyone but the author, the price to the author at once; 404 `code: 'not_for_sale'`, 400 `'own'`, 409 `'already_bought'`. |
+| `POST /points/memberships/join` | session+ban, 10/min, proxied | `{ channel*, offerId*, interval*, approveTx?, payTx? }` | 201 `{ payment, balance, message }`; 202 `{ pending, spendId }` (poll `GET /points/spends/:id`, ids `mp-`, `type: 'membership'`); 409 `code: 'token_required'` while the token is off, `'not_points'`, `'busy'`, `'used'`; 400 `'invalid'`, `'own'`, `'insufficient'`; 404 `'not_found'`, `'no_offer'`, `'off'`; 428 `code: 'sign'`. |
+| `POST /points/playlists/buy` | session+ban, 10/min, proxied | `{ channel*, playlistId*, approveTx?, payTx? }` | as above (`type: 'playlist'`; the price is the one in the channel's `paidPlaylists`), plus 403 `code: 'members_only', channel, join: true` for non-members and 409 `'already_bought'` (checker `GET /memberships/purchases`). |
+| `POST /points/posts/buy` | session+ban, 10/min, proxied | `{ author*, permlink*, approveTx?, payTx? }` | as above (`type: 'post'`, `author`, `permlink`): one members-only post its author sells once (checker `GET /memberships/posts/:author/:permlink`), for anyone but the author, the price to the author at once; 404 `code: 'not_for_sale'`, 400 `'own'`, 409 `'already_bought'`. |
 
 ## Raids
 
@@ -468,7 +465,7 @@ Built-in plugins: chess, fast draw, word guess. Game state travels on the `game`
 inside the handlers and are described above.
 
 <!-- routes:start (generated by server/scripts/list-routes.ts, do not edit by hand) -->
-165 routes.
+166 routes.
 
 | Method | Path | preHandler | Rate limit | Query | Body (`*` = required) |
 |---|---|---|---|---|---|
@@ -490,7 +487,7 @@ inside the handlers and are described above.
 | GET | `/channels/:owner/requests` | none | none |  |  |
 | GET | `/channels/:owner/rewards` | none | none |  |  |
 | GET | `/channels/:owner/supporters` | none | none |  |  |
-| PUT | `/channels/rewards` | requireAuth, checkBan | 20 / 1 minute |  | rewards*: any[] |
+| PUT | `/channels/rewards` | requireAuth, checkBan | 20 / 1 minute |  |  |
 | DELETE | `/clips/:id` | requireAuth | 30 / 1 minute |  |  |
 | POST | `/clips/:id/vertical` | requireAuth | 6 / 1 minute |  |  |
 | GET | `/clips/mine` | requireAuth | 60 / 1 minute |  |  |
@@ -514,25 +511,26 @@ inside the handlers and are described above.
 | GET | `/podcast/files/:token/:file` | none | 60 / 1 minute |  |  |
 | GET | `/podcast/recordings` | requireAuth | none |  |  |
 | GET | `/points` | requireAuth | 30 / 1 minute |  |  |
+| POST | `/points-live/effect` | none | none |  | actions*: any[] |
+| GET | `/points-live/rooms/:name` | none | none |  |  |
 | GET | `/points/:channel` | requireAuth | 30 / 1 minute |  |  |
 | GET | `/points/audio-grants` | requireAuth | none |  |  |
-| POST | `/points/awards` | none | 30 / 1 minute |  | awards*: object[] |
 | GET | `/points/awards/config` | none | none |  |  |
 | PUT | `/points/cosmetics` | requireAuth, checkBan | 30 / 1 minute |  |  |
 | POST | `/points/daily` | requireAuth | 10 / 1 minute |  |  |
 | GET | `/points/events` | none | none |  |  |
-| POST | `/points/memberships/join` | requireAuth, checkBan | 10 / 1 minute |  | channel*: string, offerId*: integer, interval*: string, approveTx: string, payTx: string |
-| GET | `/points/notifications` | requireAuth | 60 / 1 minute | limit: integer |  |
-| POST | `/points/playlists/buy` | requireAuth, checkBan | 10 / 1 minute |  | channel*: string, playlistId*: string, approveTx: string, payTx: string |
-| POST | `/points/posts/buy` | requireAuth, checkBan | 10 / 1 minute |  | author*: string, permlink*: string, approveTx: string, payTx: string |
-| POST | `/points/promote` | requireAuth, checkBan | 10 / 1 minute |  | author*: string, permlink*: string, days*: integer, burnTx: string |
+| POST | `/points/memberships/join` | requireAuth, checkBan | 10 / 1 minute |  |  |
+| GET | `/points/notifications` | requireAuth | 60 / 1 minute |  |  |
+| POST | `/points/playlists/buy` | requireAuth, checkBan | 10 / 1 minute |  |  |
+| POST | `/points/posts/buy` | requireAuth, checkBan | 10 / 1 minute |  |  |
+| POST | `/points/promote` | requireAuth, checkBan | 10 / 1 minute |  |  |
 | GET | `/points/promote/quote` | none | none |  |  |
 | POST | `/points/pwa` | requireAuth | 5 / 1 minute |  |  |
-| GET | `/points/quests` | none | 60 / 1 minute | user*: string |  |
+| GET | `/points/quests` | none | 60 / 1 minute |  |  |
 | GET | `/points/requests` | requireAuth | none |  |  |
-| POST | `/points/requests/:id/:action` | requireAuth, checkBan | 30 / 1 minute |  | permlink: string |
+| POST | `/points/requests/:id/:action` | requireAuth, checkBan | 30 / 1 minute |  |  |
 | GET | `/points/shop` | none | none |  |  |
-| POST | `/points/shop/buy` | requireAuth, checkBan | 20 / 1 minute |  | item*: string, burnTx: string |
+| POST | `/points/shop/buy` | requireAuth, checkBan | 20 / 1 minute |  |  |
 | GET | `/points/shop/orders` | requireAuth | none |  |  |
 | GET | `/points/shop/orders/:id` | requireAuth | none |  |  |
 | GET | `/points/spends/:id` | requireAuth | 60 / 1 minute |  |  |
@@ -540,7 +538,7 @@ inside the handlers and are described above.
 | GET | `/points/streak` | requireAuth | none |  |  |
 | GET | `/points/stream-extra` | requireAuth | none |  |  |
 | GET | `/points/supporters` | none | none |  |  |
-| POST | `/points/transfer` | requireAuth, checkBan | 10 / 1 minute |  | to*: string, amount*: integer, post: string, burnTx: string |
+| POST | `/points/transfer` | requireAuth, checkBan | 10 / 1 minute |  |  |
 | GET | `/premium` | none | none |  |  |
 | GET | `/premium/:username` | none | none |  |  |
 | POST | `/premium/start-testing` | requireAuth, checkBan | 5 / 1 minute |  |  |
@@ -633,7 +631,7 @@ inside the handlers and are described above.
 | GET | `/templates/:id/status` | requireAuth, checkBan | none |  |  |
 | GET | `/users/:account/cosmetics` | none | none |  |  |
 | GET | `/users/:account/points` | none | 60 / 1 minute |  |  |
-| GET | `/users/:account/points/history` | none | 60 / 1 minute | before: integer, limit: integer |  |
+| GET | `/users/:account/points/history` | none | 60 / 1 minute |  |  |
 | POST | `/whip/:owner/:slug` | none | 10 / 1 minute |  |  |
 | DELETE | `/whip/s/:token` | none | 30 / 1 minute |  |  |
 | PATCH | `/whip/s/:token` | none | 120 / 1 minute |  |  |

@@ -70,9 +70,11 @@ from [docs/](docs/) by [docs-site/](docs-site/)).
   chat, boosts, 30 second clips, and rewind while a Pro host has DVR on.
 - **Boosts**: HIVE or HBD transfers with a message on stream, paid out to the host at
   once, with goals, tiers, sound and text-to-speech alerts.
-- **Channel points**: one balance per Hive account, earned by watching, chatting and
-  streaming, spent on prediction stakes and points boosts, and logged on Hive as
-  `custom_json`.
+- **3Speak Points in the room**: earned by watching, chatting and streaming, spent
+  on prediction stakes, points boosts and the live shop. The points themselves
+  (balances, the Hive log, the 3SP token) are kept by the 3Speak checker: this
+  server counts and sends what happens in a live room, and proxies the points
+  routes the SDK calls.
 - **Recording and VOD**: the server records a stream and publishes it as the VOD of the
   stream's post; DVR, highlight clips, 9:16 clips for Shorts and a recap of 2 to 4 clips.
 - **Free and Pro**: free hosts get one 30 minute stream a day; Pro lifts the limits and
@@ -89,9 +91,9 @@ from [docs/](docs/) by [docs-site/](docs-site/)).
    |  server SDK: rooms, metadata, sendData        ^
    +--> LiveKit egress   recording, VOD, DVR, HLS, restream, podcast tracks
    +--> LiveKit ingress  WHIP: OBS, phone screen apps, headless OBS streams
-   +--> MongoDB          Pro flags, templates, chat backlog, polls, points, clips, events
-   +--> Hive API         signature checks, boost transfers, points log
-   +--> 3Speak services  VOD upload, stream announcements, stream stats (optional)
+   +--> MongoDB          Pro flags, templates, chat backlog, polls, clips, events
+   +--> Hive API         signature checks, boost transfers
+   +--> 3Speak services  VOD upload, stream announcements, stream stats, points (optional)
 ```
 
 The API never touches media. It checks who you are, decides what you may do, hands out
@@ -277,15 +279,8 @@ with zod; the server exits on an invalid value). The main keys are below; the
 | `STREAM_LIMIT_EXEMPT` | Comma list of accounts without the free daily stream limit | empty |
 | `MAX_GUESTS_PER_ROOM` | WebRTC guest cap per room | `50` |
 | `CHAT_BACKLOG_SIZE` | Chat lines kept per room | `300` |
-| `POINTS_START`, `POINTS_TTL_DAYS` | Starting channel points, and days until an untouched balance starts over | `1000`, `90` |
-| `POINTS_LOG_ACCOUNT`, `POINTS_LOG_POSTING_KEY` | Account and posting key that log points on Hive; without a key the rows wait in Mongo | `threespeak-pro`, empty |
-| `POINTS_TOKEN_CONTRACT` | The 3SP contract on Magi: earnings are minted, spends burn on chain first. Empty keeps points in Mongo only | empty |
-| `POINTS_MINTER_POSTING_KEY`, `POINTS_SPEND_SIGNER_POSTING_KEY` | Posting keys of the minter (`threespeak-pro`) and of the account that signs users' spends (`threespeak`) | empty |
-| `POINTS_AWARD_SECRET` | Lets the checker send its awards (`POST /points/awards`: leaderboards, remixes, watching, listening, posts, tips, followers...); also books video promotions paid with points on the checker | empty |
-| `POINTS_DOUBLE_WEEKENDS`, `POINTS_DOUBLE_WINDOWS` | Double points: every earning pays x2 on weekends (Saturday and Sunday, UTC) when `true`, and inside these windows (comma list of `<ISO start>/<ISO end>`) | `false`, empty |
-| `POINTS_FIRSTS_SINCE` | A first stream pays its 500 points only for accounts whose first stream is on or after this date | `2026-11-26` |
-| `POINTS_QUESTS` | Comma list of quest ids to run every week instead of the rotation (`finish3`, `listen30`, `pollvote2`, `tag5`, `live30`) | empty |
-| `PROMOTE_POINTS_PER_24H` | Points it costs to promote a 3Speak video for 24 h (`POST /points/promote`) | `5000` |
+| `POINTS_API_URL`, `POINTS_INTERNAL_SECRET` | 3Speak Points live on the checker: its base URL and the shared secret of its `/points/internal/*` routes (the checker calls `/points-live/*` here with the same secret). Either empty: earnings wait in the outbox, spends answer 503 | empty, empty |
+| `MEMBERSHIPS_API_URL` | The checker that answers `/memberships/*` (member looks in chat, members-only chat and polls, new-member alerts). Empty: memberships off | empty |
 | `RAID_COUNTDOWN_SEC`, `RAID_COOLDOWN_MIN` | Raid countdown and per-host cooldown | `10`, `10` |
 
 The demo reads `VITE_API_URL`, `VITE_LIVEKIT_URL` and optionally
@@ -394,7 +389,6 @@ npx tsc --noEmit         # typecheck, as CI does
 npm run routes           # print the route table from the code
 npm run routes:check     # fail when docs/api-routes.md is out of date
 npm run load-collections -- <file.json>   # load word-guess word lists into Mongo
-npm run points:replay    # rebuild every points balance from the Hive log alone
 
 # packages/sdk-core/ and packages/sdk-react/
 npm run build            # tsc -> dist/
@@ -422,7 +416,7 @@ server, builds both SDKs, the demo and the docs site, and tests the deploy scrip
 │   ├── src/lib/             # logic and stores: boosts, points, HLS, recording, templates, ...
 │   ├── src/games/           # chess, fast draw, word guess
 │   ├── src/middleware/      # requireAuth, checkBan
-│   ├── scripts/             # route table, word lists, points replay
+│   ├── scripts/             # route table, word lists
 │   └── test/                # vitest suites
 ├── packages/
 │   ├── sdk-core/            # @snapie/hangouts-core: API client, login helpers, types

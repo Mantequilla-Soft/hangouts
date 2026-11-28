@@ -640,6 +640,8 @@ value). Required ones have no default.
 | `HLS_VIDEO_BITRATE` | `2000` kbps | HLS rendition bitrate. |
 | `CAPTIONS_ENABLED` | `false` | Live caption slots. |
 | `CAPTIONS_MAX_STREAMS`, `CAPTIONS_SLOT_TTL_SEC` | `3`, `90` | Caption slots at once; slot lifetime without renewal. |
+| `POINTS_API_URL`, `POINTS_INTERNAL_SECRET` | | 3Speak Points are the checker's: its base URL and the shared secret (header `x-points-internal`) for its `/points/internal/*` routes, the proxied points routes, and the checker's calls to `/points-live/*` here. Either empty: earnings wait in `points-earn-outbox`, spends answer 503. |
+| `MEMBERSHIPS_API_URL` | | The checker that answers `/memberships/*` (member looks in chat, members-only chat and polls, new-member alerts). Empty: off. |
 
 Read straight from the environment elsewhere (not in `config.ts`):
 
@@ -647,26 +649,10 @@ Read straight from the environment elsewhere (not in `config.ts`):
 |---|---|---|
 | `MAX_GUESTS_PER_ROOM` | `50` | WebRTC guest cap per room (`routes/rooms.ts`). |
 | `CHAT_BACKLOG_SIZE` | `300` | Lines kept per room (`lib/chatBacklog.ts`). |
-| `POINTS_START` | `1000` | Starting channel points (`lib/points.ts`). |
-| `POINTS_TTL_DAYS` | `90` | A balance untouched this long starts over at `POINTS_START`, logged as an `expire` movement. |
 | `POINTS_BOOST_MIN` | `2500` | The smallest boost paid with points. |
 | `POINTS_EARN_ENABLED` | `true` | `false` stops the once-a-minute watching and streaming points. |
-| `POINTS_BATCH_MIN` | `5` | Earnings are paid out and logged on Hive in batches this often. |
-| `POINTS_LOG_ACCOUNT` | `threespeak-pro` | Signs the custom_json points log. |
-| `POINTS_LOG_POSTING_KEY` | | Its posting key. Without it, the boost wallet's active key when it is the same account; without either, rows wait in Mongo. |
-| `POINTS_TOKEN_CONTRACT` | | The 3Speak Points (3SP) contract on Magi. Empty: points stay Mongo-only. Set it on ONE server only. Live once `npm run points:airdrop -- --yes` ran (`lib/pointsToken.ts`). |
-| `POINTS_TOKEN_NET_ID` | `vsc-mainnet` | `vsc-testnet` for the testnet contract. |
-| `POINTS_TOKEN_GRAPHQL_URLS` | techcoderx, atexoras | Magi GraphQL endpoints, comma-separated, first that answers. |
-| `POINTS_MINTER_ACCOUNT`, `POINTS_MINTER_POSTING_KEY` | `threespeak-pro`, | The minter (`mintBatch`). Empty key: `POINTS_LOG_POSTING_KEY` when it is the same account. |
-| `POINTS_SPEND_SIGNER_ACCOUNT`, `POINTS_SPEND_SIGNER_POSTING_KEY` | `threespeak`, | Signs a user's spend (`burn`) under their posting authority. Empty key: the user's wallet signs every spend. |
-| `POINTS_MINT_INTERVAL_MIN` | `60` | Minutes between mint batches (the minter pays Magi RC per row). |
-| `POINTS_SPEND_WAIT_MS` | `30000` | How long a spend request waits for Magi before answering 202. |
-| `POINTS_AWARD_SECRET` | | Shared secret for `POST /points/awards` (the checker's awards, `lib/pointsAwards.ts`) and for booking points promotions on the checker (`PUT /promote/points`). Empty: both off. |
-| `POINTS_DOUBLE_WEEKENDS` | `false` | `true`: every earning pays x2 from Saturday 00:00 to Sunday 24:00 UTC (`lib/pointsEvents.ts`). |
-| `POINTS_DOUBLE_WINDOWS` | | More double-points windows, a comma list of `<ISO start>/<ISO end>`. |
-| `POINTS_FIRSTS_SINCE` | `2026-11-26` | A first stream pays only for accounts whose first stream is on or after this date. |
-| `POINTS_QUESTS` | | Quest ids to run every week instead of the built-in rotation (`lib/pointsQuests.ts`). |
-| `PROMOTE_POINTS_PER_24H` | `5000` | Points per 24 h to promote a 3Speak video (`POST /points/promote`). |
+| `POINTS_BATCH_MIN` | `5` | Minutes of live earnings summed per account and kind before they go to the checker (`lib/points.ts`). |
+| `POINTS_API_TIMEOUT_MS`, `POINTS_SPEND_TIMEOUT_MS`, `POINTS_API_RETRIES` | `10000`, `45000`, `2` | Checker calls (`lib/pointsClient.ts`): the timeout of a call, of a spend (the checker waits up to 30 s for Magi), and the retries of a call that is safe to repeat. |
 | `RAID_COUNTDOWN_SEC`, `RAID_COOLDOWN_MIN` | `10`, `10` | Raid countdown and per-host cooldown (`lib/raids.ts`). |
 
 ## Mongo collections
@@ -682,8 +668,8 @@ All in the database named by `MONGODB_URI`. The server creates its indexes on fi
 | `studio-overlays` | A host's overlay templates. | 400 days after the last save |
 | `chat-backlog` | Recent chat lines per room (batched writes). | 1 day |
 | `stream-polls` | Finished polls and predictions. | 1 year |
-| `points` | Channel points, one balance per Hive account. | none: a balance untouched for `POINTS_TTL_DAYS` is reset by a logged `expire` movement |
-| `points-ledger` | Every points movement (the wallet history), with the Hive tx that logged it. | 400 days |
+| `points-earn-outbox` | Live earnings (watch, chat, stream, raid, battle, boost minutes and the live awards) waiting for the checker; a row goes as soon as the checker answered for it. The points themselves are the checker's. | 7 days |
+| `points-live-waiting` | Points boosts and stakes whose burn waits for Magi, so their room effect still plays after a restart. | 1 day |
 | `raid-settings` | "Accept raids" opt-out per host. | none |
 | `stream-highlights` | Highlight moments per room. | 30 days |
 | `stream-clips` | Kept clips (file on disk). | `CLIP_KEEP_HOURS` |
