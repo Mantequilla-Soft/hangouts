@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { config } from '../config.js';
 import { MISSING_AUTHORITY_RE, contractCallOp, hiveAddress, magi, tokenContract } from './magi.js';
 import {
-  activeSettings, forgetMembership, membershipCheck, paidPlaylist, paidPost,
+  activeSettings, forgetMembership, membershipCheck, paidPlaylist, paidPost, purchases,
 } from './memberships.js';
 import { pointsStore } from './points.js';
 import { ledgerStore, newRow } from './pointsLedger.js';
@@ -36,6 +36,8 @@ const APPROVE_RC_LIMIT = 2000;
 const PAY_RC_LIMIT = 10_000;
 const GIVE_UP_MS = 60 * 60 * 1000;
 const POLL_MS = 1500;
+/** How long a confirmed membership pay waits for the contract's answer. */
+const OUTPUT_WAIT_MS = 10 * 60 * 1000;
 /** A second server-signed request for the same thing while one runs is refused. */
 const BUSY_MS = 10 * 60 * 1000;
 const ACCOUNT_RE = /^[a-z][a-z0-9.-]{2,15}$/;
@@ -55,6 +57,10 @@ export interface MemberPayDoc {
   /** A post bought once (kind 'post'): its permlink; `channel` is its author. */
   permlink?: string;
   amount: number;
+  /** The pay went to the creator at once (read from the contract's answer:
+   *  a one-time pay, a subscription started or reactivated; a top-up waits
+   *  in the contract until it is collected). */
+  creatorPaid?: boolean;
   /** The subs contract's pay_offer payload. */
   payload: string;
   approveTx?: string;
@@ -117,6 +123,11 @@ function wholePoints(price: number): number {
   return price;
 }
 
+/** What the user bought from the channel; the checker must answer before points are taken. */
+async function bought(user: string, channel: string) {
+  try { return await purchases(user, channel); } catch { throw unavailable(); }
+}
+
 /** A membership of `channel` on one of its 3SP offers, for one interval. */
 export async function planJoin(user: string, input: { channel?: unknown; offerId?: unknown; interval?: unknown }): Promise<PayPlan> {
   const u = acct(user);
@@ -156,6 +167,9 @@ export async function planPlaylist(user: string, input: { channel?: unknown; pla
   if (!check?.member) {
     throw new MemberPayError(403, 'members_only', `Only members of @${pl.channel} can buy this playlist.`, { channel: pl.channel, join: true });
   }
+  if ((await bought(u, pl.channel)).playlists.some((p) => p.playlistId === id)) {
+    throw new MemberPayError(409, 'already_bought', 'You already have this playlist.');
+  }
   return { kind: 'playlist', channel: pl.channel, offerId: pl.offerId, playlistId: id, amount: wholePoints(pl.price), payload: `${pl.offerId}` };
 }
 
@@ -173,6 +187,9 @@ export async function planPost(user: string, input: { author?: unknown; permlink
   try { post = await paidPost(author, permlink); } catch { throw unavailable(); }
   if (!post) throw new MemberPayError(404, 'not_for_sale', 'This video cannot be bought on its own.');
   if (post.asset !== pointsAsset()) throw new MemberPayError(409, 'not_points', 'This video is not paid in points.');
+  const had = (await bought(u, author)).posts.some((p) => (post.videoId && p.videoId === post.videoId)
+    || (p.author === author && (p.permlink === permlink || p.permlink === post.permlink)));
+  if (had) throw new MemberPayError(409, 'already_bought', 'You already have this video.');
   return { kind: 'post', channel: author, offerId: post.offerId, permlink, amount: wholePoints(post.price), payload: `${post.offerId}` };
 }
 
@@ -220,9 +237,10 @@ async function settle(doc: MemberPayDoc, now: number): Promise<void> {
     : doc.kind === 'post' ? `post:${doc.channel}/${doc.permlink}` : `playlist:${doc.playlistId}`;
   const deltas = new Map<string, number>([[doc.user, -doc.amount]]);
   const rows = [newRow(doc.user, -doc.amount, 'transfer', now, ref, 'chain')];
-  // A one-time offer pays the creator at once; a membership's points wait in
-  // the subs contract until it is collected (they are not the creator's yet).
-  if (doc.kind !== 'join') {
+  // A one-time offer, and the first interval of a new or reactivated
+  // membership, pay the creator at once; a top-up waits in the subs contract
+  // until it is collected (lib/membershipCollect.ts credits it then).
+  if (doc.creatorPaid) {
     deltas.set(doc.channel, doc.amount);
     rows.push(newRow(doc.channel, doc.amount, 'transfer', now, doc.user, 'chain'));
   }
@@ -278,7 +296,16 @@ export async function advancePay(doc: MemberPayDoc, now = Date.now()): Promise<M
     await patch(doc, ['paying'], { status: 'failed', error, doneAt: now });
     return 'failed';
   }
-  const won = await patch(doc, ['paying'], { status: 'ok', doneAt: now });
+  // Who got the points: the contract's answer says (never guessed).
+  let creatorPaid = doc.kind !== 'join';
+  if (doc.kind === 'join') {
+    let out: { ok: boolean; ret: string } | null = null;
+    try { out = (await magi().output?.(doc.payTx!)) ?? null; } catch { out = null; }
+    if (!out && now - doc.createdAt < OUTPUT_WAIT_MS) return 'paying';
+    creatorPaid = !!out && /^subscription (started|reactivated)/.test(out.ret);
+    if (!out) console.warn(`[Memberships] payment ${doc.id}: no contract answer, the creator's points are not credited`);
+  }
+  const won = await patch(doc, ['paying'], { status: 'ok', doneAt: now, creatorPaid });
   if (!won) return (await pays().findOne({ id: doc.id }))?.status ?? 'ok';
   await settle(won, now);
   return 'ok';

@@ -15,6 +15,7 @@ import { hivePointsLogWriter } from './lib/pointsChain.js';
 import { startPointsToken } from './lib/pointsToken.js';
 import { startMemberPays } from './lib/membershipPay.js';
 import { startMemberAlerts } from './lib/memberAlerts.js';
+import { startMemberCollect } from './lib/membershipCollect.js';
 import { sweepShop } from './lib/pointsShop.js';
 import { sweepShopRooms } from './lib/shopLive.js';
 
@@ -39,6 +40,9 @@ startPointsToken((msg) => server.log.info(msg));
 // members announced in their channel's live rooms (both off when unset).
 startMemberPays();
 startMemberAlerts((msg) => server.log.warn(msg));
+// ...and the subs contract's collect for their offers, the creators credited
+// with the 3SP it paid out (off without the subs contract or the log key).
+startMemberCollect((msg) => server.log.info(msg));
 
 // Points shop: held orders nobody decided on come back, and the spotlight
 // auction closes when its week starts. Every minute.

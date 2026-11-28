@@ -36,6 +36,9 @@ export interface MagiApi {
    *  points token unless `contractId` names another contract (the subs
    *  contract, whose payloads are plain strings). */
   call(user: string, signerKey: string, action: string, payload: Record<string, unknown> | string, rcLimit: number, contractId?: string): Promise<string>;
+  /** The contract's own answer to a call (findContractOutput by input):
+   *  `ret` is what the method returned. Null while Magi has none yet. */
+  output?(txid: string): Promise<{ ok: boolean; ret: string } | null>;
 }
 
 export const MISSING_AUTHORITY_RE = /missing required posting authority/i;
@@ -107,6 +110,10 @@ const SIMULATE = `query($input: SimulateContractCallsInput!) {
   simulateContractCalls(input: $input) { success err_msg ret }
 }`;
 
+const FIND_OUTPUT = `query($id: String!) {
+  findContractOutput(filterOptions: { byInput: $id }) { inputs results { ok ret } }
+}`;
+
 const FIND_TX = `query($ids: [String!]) {
   findTransaction(filterOptions: { byIds: $ids }) {
     id status error required_auths required_posting_auths ops { type data }
@@ -153,6 +160,16 @@ export const magiGraphql: MagiApi = {
       action: typeof call.action === 'string' ? call.action : undefined,
       payload: typeof call.payload === 'string' ? call.payload : undefined,
     };
+  },
+
+  async output(txid) {
+    const data = await graphql<{ findContractOutput: Array<{ inputs: string[]; results: Array<{ ok: boolean; ret: string }> }> | null }>(FIND_OUTPUT, { id: txid });
+    // One block output carries every input of that block: ours by position.
+    for (const row of data.findContractOutput ?? []) {
+      const i = (row.inputs ?? []).indexOf(txid);
+      if (i >= 0 && row.results?.[i]) return { ok: !!row.results[i].ok, ret: String(row.results[i].ret ?? '') };
+    }
+    return null;
   },
 
   async call(user, signerKey, action, payload, rcLimit, contractId) {

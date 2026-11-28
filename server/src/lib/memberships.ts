@@ -294,7 +294,7 @@ export async function paidPlaylist(channel: string, playlistId: string): Promise
 }
 
 /** A members-only post its author sells once (spec section 6). */
-export interface PaidPost { author: string; permlink: string; offerId: number; asset: string; price: number }
+export interface PaidPost { author: string; permlink: string; videoId: string; offerId: number; asset: string; price: number }
 
 /**
  * The one-time price of a post (GET /memberships/posts/:author/:permlink):
@@ -310,7 +310,62 @@ export async function paidPost(author: string, permlink: string): Promise<PaidPo
   const price = Number(raw.price);
   const offerId = Number(raw.offerId);
   if (!Number.isInteger(offerId) || offerId < 0 || !Number.isFinite(price) || price <= 0 || typeof raw.asset !== 'string') return null;
-  return { author: a, permlink: p, offerId, asset: raw.asset, price };
+  return {
+    author: a, permlink: typeof raw.permlink === 'string' && raw.permlink ? raw.permlink : p,
+    videoId: typeof raw.videoId === 'string' ? raw.videoId : '', offerId, asset: raw.asset, price,
+  };
+}
+
+export interface Purchases {
+  posts: Array<{ videoId: string; author: string; permlink: string | null; channel: string }>;
+  playlists: Array<{ playlistId: string; channel: string }>;
+}
+
+/**
+ * What `user` bought once from `channel` (GET /memberships/purchases), so a
+ * second payment for the same post or playlist is refused. Uncached. Throws
+ * when the checker cannot answer (the caller does not take points then).
+ */
+export async function purchases(user: string, channel: string): Promise<Purchases> {
+  const u = acct(user);
+  const c = acct(channel);
+  if (!membershipsEnabled() || !ACCOUNT_RE.test(u) || !ACCOUNT_RE.test(c)) return { posts: [], playlists: [] };
+  const raw = await getJson(`/memberships/purchases?user=${encodeURIComponent(u)}&channel=${encodeURIComponent(c)}`) as Record<string, unknown> | null;
+  const posts = (Array.isArray(raw?.posts) ? raw.posts : []).flatMap((x) => {
+    const p = x as Record<string, unknown> | null;
+    return p ? [{
+      videoId: typeof p.videoId === 'string' ? p.videoId : '', author: acct(p.author),
+      permlink: typeof p.permlink === 'string' ? p.permlink : null, channel: acct(p.channel),
+    }] : [];
+  });
+  const playlists = (Array.isArray(raw?.playlists) ? raw.playlists : []).flatMap((x) => {
+    const p = x as Record<string, unknown> | null;
+    return p && typeof p.playlistId === 'string' ? [{ playlistId: p.playlistId, channel: acct(p.channel) }] : [];
+  });
+  return { posts, playlists };
+}
+
+export interface ListedChannel { channel: string; offers: Array<{ offerId: number; asset: string }> }
+
+/**
+ * The channels with memberships on and their subscription offers (GET
+ * /memberships/channels), for the collect keeper. As the creators entered
+ * them: the provider is not checked there. 404 (off): none.
+ */
+export async function membershipChannels(): Promise<ListedChannel[]> {
+  if (!membershipsEnabled()) return [];
+  const raw = await getJson('/memberships/channels') as { channels?: unknown } | null;
+  return (Array.isArray(raw?.channels) ? raw.channels : []).flatMap((x): ListedChannel[] => {
+    const r = x as Record<string, unknown> | null;
+    const channel = acct(r?.channel);
+    if (!ACCOUNT_RE.test(channel)) return [];
+    const offers = (Array.isArray(r?.offers) ? r.offers : []).flatMap((o) => {
+      const v = o as Record<string, unknown> | null;
+      const offerId = Number(v?.offerId);
+      return v && Number.isInteger(offerId) && offerId > 0 && typeof v.asset === 'string' ? [{ offerId, asset: v.asset }] : [];
+    });
+    return [{ channel, offers }];
+  });
 }
 
 // ── new members (the live alert) ──────────────────────────────────────────

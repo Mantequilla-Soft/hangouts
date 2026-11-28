@@ -261,14 +261,20 @@ token `approve` (spender `contract:<subs>`) and then subs `pay_offer`, both
 signed by `POINTS_SPEND_SIGNER_POSTING_KEY` under the user's posting authority.
 Without it, a 428 `{ code: 'sign', op, txField, step }` asks the wallet to sign:
 `txField: 'approveTx'` first, then (sent again with it) `txField: 'payTx'`.
+The creator's points follow what the contract answered: a one-time pay and the
+first interval of a new or reactivated membership go to the creator at once; a
+top-up waits in the contract. A keeper (`POINTS_MEMBERSHIP_COLLECT_MIN`, default
+60) runs `collect_subscriptions` for the offers of `GET /memberships/channels`
+as `POINTS_LOG_ACCOUNT` and credits creators with what the indexed `ocb` events
+of that run paid (`OKI_HASURA_URL`), only when the offer's provider is the channel.
 
 | Route | Auth | Body | Answer |
 |---|---|---|---|
 | `GET /channels/:owner/membership` | optional session, 60/min | | `{ enabled: false }`, or `{ enabled: true, channel, color, badgeName, perks, shopDiscountPct, offers: [{ offerId, asset, intervals, points }], you: { member, look, discountPct } \| null }` |
 | `PUT /rooms/:name/members-only` | session+ban, host, 20/min | `{ chat* }` | `{ membersOnlyChat }` (room metadata `membersOnlyChat`); 409 `code: 'perk_off'` without `perks.chatOnly`; 404 `code: 'off'`. |
 | `POST /points/memberships/join` | session+ban, 10/min | `{ channel*, offerId*, interval*, approveTx?, payTx? }` | 201 `{ payment, balance, message }`; 202 `{ pending, spendId }` (poll `GET /points/spends/:id`, ids `mp-`, `type: 'membership'`); 409 `code: 'token_required'` while the token is off, `'not_points'`, `'busy'`, `'used'`; 400 `'invalid'`, `'own'`, `'insufficient'`; 404 `'not_found'`, `'no_offer'`, `'off'`; 428 `code: 'sign'`. |
-| `POST /points/playlists/buy` | session+ban, 10/min | `{ channel*, playlistId*, approveTx?, payTx? }` | as above (`type: 'playlist'`; the price is the one in the channel's `paidPlaylists`), plus 403 `code: 'members_only', channel, join: true` for non-members. |
-| `POST /points/posts/buy` | session+ban, 10/min | `{ author*, permlink*, approveTx?, payTx? }` | as above (`type: 'post'`, `author`, `permlink`): one members-only post its author sells once (checker `GET /memberships/posts/:author/:permlink`), for anyone but the author, the price to the author at once; 404 `code: 'not_for_sale'`, 400 `'own'`. |
+| `POST /points/playlists/buy` | session+ban, 10/min | `{ channel*, playlistId*, approveTx?, payTx? }` | as above (`type: 'playlist'`; the price is the one in the channel's `paidPlaylists`), plus 403 `code: 'members_only', channel, join: true` for non-members and 409 `'already_bought'` (checker `GET /memberships/purchases`). |
+| `POST /points/posts/buy` | session+ban, 10/min | `{ author*, permlink*, approveTx?, payTx? }` | as above (`type: 'post'`, `author`, `permlink`): one members-only post its author sells once (checker `GET /memberships/posts/:author/:permlink`), for anyone but the author, the price to the author at once; 404 `code: 'not_for_sale'`, 400 `'own'`, 409 `'already_bought'`. |
 
 ## Raids
 

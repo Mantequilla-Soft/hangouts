@@ -71,6 +71,15 @@ const envSchema = z.object({
   // The Okinoko subs contract on Magi: joining a channel or buying a paid
   // playlist with points pays its offer there (lib/membershipPay.ts).
   SUBS_CONTRACT_ID: z.string().default(''),
+  // The membership collect keeper (lib/membershipCollect.ts): every this many
+  // minutes it runs the subs contract's `collect_subscriptions` for the offers
+  // of channels with memberships on, signed by POINTS_LOG_ACCOUNT with
+  // POINTS_LOG_POSTING_KEY. Off without MEMBERSHIPS_API_URL, SUBS_CONTRACT_ID
+  // or that key.
+  POINTS_MEMBERSHIP_COLLECT_MIN: z.coerce.number().int().min(1).default(60),
+  // The Okinoko indexer (Hasura) with the subs contract's events: what a
+  // collect paid out is read there, never guessed.
+  OKI_HASURA_URL: z.string().default('https://api.okinoko.io/hasura/v1/graphql'),
   // Shared secret for POST /points/awards (the checker sends leaderboard and
   // remix awards). Empty = the endpoint is off.
   POINTS_AWARD_SECRET: z.string().default(''),
