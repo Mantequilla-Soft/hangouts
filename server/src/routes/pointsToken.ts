@@ -13,6 +13,7 @@ import { TRANSFER_MAX, transferPoints } from '../lib/pointsTransfer.js';
 import { checkBan } from '../middleware/checkBan.js';
 import { memberPayStatus, payView, subsContract } from '../lib/membershipPay.js';
 import { membershipsEnabled } from '../lib/memberships.js';
+import { NOTIFY_LIMIT_DEFAULT, NOTIFY_LIMIT_MAX, pointsNotifications } from '../lib/pointsNotify.js';
 
 /** A spend that could not go through, as JSON the SDK reads: `code` says
  *  what to do (sign: the op is in `op`; insufficient: `onChain`, `unminted`). */
@@ -50,6 +51,20 @@ export const pointsTokenRoutes: FastifyPluginAsync = async (fastify) => {
     const awarded = await awardDailyLogin(request.username).catch(() => false);
     reply.header('Cache-Control', 'no-store');
     return reply.send({ awarded, points: awarded ? LOGIN_POINTS : 0, balance: await pointsBalance(request.username) });
+  });
+
+  // Points in 3Speak's notification bell (lib/pointsNotify.ts): the last 30
+  // days of earnings, grouped. What was seen is the checker's to keep.
+  fastify.get('/points/notifications', {
+    preHandler: [requireAuth],
+    config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
+    schema: { querystring: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: NOTIFY_LIMIT_MAX } } } },
+  }, async (request, reply) => {
+    const user = pointsAccount(request.username);
+    if (!user) return reply.code(400).send({ message: 'Not a Hive account.' });
+    const { limit = NOTIFY_LIMIT_DEFAULT } = request.query as { limit?: number };
+    reply.header('Cache-Control', 'no-store');
+    return reply.send(await pointsNotifications(user, limit));
   });
 
   // Awards the checker computes (leaderboards, remixes, watching, listening,

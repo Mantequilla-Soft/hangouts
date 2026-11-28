@@ -74,7 +74,31 @@ export interface LedgerStore {
   unmintedTotal(user: string): Promise<number>;
   /** When the user's oldest row of `kind` is from (ms), or null. */
   earliest(user: string, kind: PointsKind): Promise<number | null>;
+  /** A user's earnings since `since` (ms) for the notification bell
+   *  (lib/pointsNotify.ts), summed per UTC day and kind, newest first. */
+  earned(user: string, since: number, limit: number): Promise<EarnedGroup[]>;
 }
+
+/**
+ * Rows with delta > 0 (an `expire` back up to the start is no earning),
+ * summed per UTC day and kind. `transfer` rows stay one group each (`id`, the
+ * row's), so the sender (`ref`) of every incoming transfer is kept.
+ */
+export interface EarnedGroup {
+  /** YYYY-MM-DD, UTC. */
+  day: string;
+  kind: PointsKind;
+  points: number;
+  count: number;
+  /** The newest row's time (ms). */
+  at: number;
+  /** The newest row's ref. */
+  ref?: string;
+  /** transfer only: the row id. */
+  id?: string;
+}
+
+const utcDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
 export function memoryLedgerStore(): LedgerStore & { rows: LedgerRow[] } {
   const rows: LedgerRow[] = [];
@@ -103,6 +127,22 @@ export function memoryLedgerStore(): LedgerStore & { rows: LedgerRow[] } {
     async earliest(user, kind) {
       const ats = rows.filter((r) => r.user === user && r.kind === kind).map((r) => r.at);
       return ats.length ? Math.min(...ats) : null;
+    },
+    async earned(user, since, limit) {
+      const groups = new Map<string, EarnedGroup>();
+      const mine = rows.filter((r) => r.user === user && r.at >= since && r.delta > 0 && r.kind !== 'expire')
+        .sort((a, b) => b.at - a.at);
+      for (const r of mine) {
+        const day = utcDay(r.at);
+        const k = `${day}|${r.kind}|${r.kind === 'transfer' ? r.id : ''}`;
+        const g = groups.get(k);
+        if (g) { g.points += r.delta; g.count += 1; continue; }
+        groups.set(k, {
+          day, kind: r.kind, points: r.delta, count: 1, at: r.at,
+          ...(r.ref ? { ref: r.ref } : {}), ...(r.kind === 'transfer' ? { id: r.id } : {}),
+        });
+      }
+      return [...groups.values()].sort((a, b) => b.at - a.at).slice(0, limit);
     },
   };
 }
@@ -183,6 +223,33 @@ const mongoLedger: LedgerStore = {
     if (!c) return fallback.earliest(user, kind);
     const [d] = await c.find({ user, kind }, { projection: { at: 1 } }).sort({ at: 1 }).limit(1).toArray();
     return d ? d.at.getTime() : null;
+  },
+  async earned(user, since, limit) {
+    const c = await collection();
+    if (!c) return fallback.earned(user, since, limit);
+    // { user, at } index; sorted first so $first is the newest row's ref.
+    const docs = await c.aggregate<{
+      _id: { day: string; kind: PointsKind; row: string | null }; points: number; count: number; at: Date; ref?: string | null;
+    }>([
+      { $match: { user, at: { $gte: new Date(since) }, delta: { $gt: 0 }, kind: { $ne: 'expire' } } },
+      { $sort: { at: -1 } },
+      {
+        $group: {
+          _id: {
+            day: { $dateToString: { format: '%Y-%m-%d', date: '$at', timezone: 'UTC' } },
+            kind: '$kind',
+            row: { $cond: [{ $eq: ['$kind', 'transfer'] }, '$id', null] },
+          },
+          points: { $sum: '$delta' }, count: { $sum: 1 }, at: { $max: '$at' }, ref: { $first: '$ref' },
+        },
+      },
+      { $sort: { at: -1 } },
+      { $limit: limit },
+    ]).toArray();
+    return docs.map((d) => ({
+      day: d._id.day, kind: d._id.kind, points: d.points, count: d.count, at: d.at.getTime(),
+      ...(d.ref ? { ref: d.ref } : {}), ...(d._id.row ? { id: d._id.row } : {}),
+    }));
   },
 };
 
