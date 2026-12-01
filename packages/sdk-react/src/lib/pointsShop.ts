@@ -138,6 +138,18 @@ export const BADGE_EMOJIS: Readonly<Record<string, string>> = {
   'badge-star': '⭐',
   'badge-diamond': '💎',
   'badge-crown': '👑',
+  'badge-rocket': '🚀',
+  'badge-alien': '👽',
+  'badge-robot': '🤖',
+  'badge-unicorn': '🦄',
+  'badge-ghost': '👻',
+  'badge-dragon': '🐉',
+  'badge-lightning': '⚡',
+  'badge-mic': '🎙️',
+  'badge-clapper': '🎬',
+  'badge-headphones': '🎧',
+  'badge-pizza': '🍕',
+  'badge-octopus': '🐙',
 };
 
 /** An avatar frame: the class the SDK stylesheet draws (flat rings, no gradient). */
@@ -145,9 +157,19 @@ export const FRAME_CLASSES: Readonly<Record<string, string>> = {
   'frame-gold': 'hh-frame hh-frame--gold',
   'frame-neon': 'hh-frame hh-frame--neon',
   'frame-rainbow': 'hh-frame hh-frame--rainbow',
+  'frame-silver': 'hh-frame hh-frame--silver',
+  'frame-ruby': 'hh-frame hh-frame--ruby',
+  'frame-emerald': 'hh-frame hh-frame--emerald',
+  'frame-neonpink': 'hh-frame hh-frame--neonpink',
+  'frame-fire': 'hh-frame hh-frame--fire',
+  'frame-ice': 'hh-frame hh-frame--ice',
+  'frame-dashed': 'hh-frame hh-frame--dashed',
+  'frame-dotted': 'hh-frame hh-frame--dotted',
+  'frame-threespeak': 'hh-frame hh-frame--threespeak',
 };
 
-/** A profile theme: a class that sets --hh-profile-bg, --hh-profile-text and
+/** A profile theme (no longer sold: the 3Speak shop dropped themes 2026-12-01;
+ *  kept so an older catalog still parses): a class that sets --hh-profile-bg, --hh-profile-text and
  *  --hh-profile-accent (flat colours) for a profile card or channel header. */
 export const THEME_CLASSES: Readonly<Record<string, string>> = {
   'theme-midnight': 'hh-profile-theme hh-profile-theme--midnight',

@@ -61,6 +61,15 @@
 .hh-frame--rainbow {
   box-shadow: 0 0 0 1px #ff5fa2, 0 0 0 2px #f5b400, 0 0 0 3px #2fbf68, 0 0 0 4px #13c4d6, 0 0 0 5px #9b7bff;
 }
+.hh-frame--silver { box-shadow: 0 0 0 2px #c9ced8; }
+.hh-frame--ruby { box-shadow: 0 0 0 2px #ff3d4f; }
+.hh-frame--emerald { box-shadow: 0 0 0 2px #2fbf68; }
+.hh-frame--neonpink { box-shadow: 0 0 0 2px #ff5fa2, 0 0 0 4px color-mix(in srgb, #ff5fa2 35%, transparent); }
+.hh-frame--fire { box-shadow: 0 0 0 1px #ffd23f, 0 0 0 2px #ff8a1f, 0 0 0 3px #ff3d2e; }
+.hh-frame--ice { box-shadow: 0 0 0 1px #e6f8ff, 0 0 0 2px #7fd8f0, 0 0 0 3px #3d7bff; }
+.hh-frame--dashed { outline: 2px dashed #13c4d6; outline-offset: 1px; }
+.hh-frame--dotted { outline: 2px dotted #f5b400; outline-offset: 1px; }
+.hh-frame--threespeak { box-shadow: 0 0 0 2px #13c4d6, 0 0 0 4px #ff5252; }
 .hh-chat__msg-avatar.hh-frame { margin: 2px; }
 
 /* Profile themes, for a profile card or channel header: flat colours as
