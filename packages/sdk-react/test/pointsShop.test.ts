@@ -167,7 +167,7 @@ describe('stickers and cosmetics in chat', () => {
       'frame-gold', 'frame-neon', 'frame-rainbow', 'frame-silver', 'frame-ruby', 'frame-emerald', 'frame-neonpink', 'frame-fire',
       'frame-ice', 'frame-dashed', 'frame-dotted', 'frame-threespeak', 'theme-midnight', 'theme-sunset', 'theme-forest',
       ...['cat', 'dog', 'fox', 'panda', 'penguin', 'frog', 'owl', 'sloth', 'koala', 'hamster', 'burger', 'fries', 'hotdog', 'taco', 'donut', 'popcorn'].map((b) => `badge-${b}`),
-      ...['pulse', 'sonar', 'glow', 'heartbeat', 'disco', 'onair', 'flicker', 'beat'].map((a) => `frame-anim-${a}`)]) {
+      ...['pulse', 'sonar', 'glow', 'heartbeat', 'disco', 'flicker', 'beat', 'flames', 'glitch', 'scanlines', 'static', 'tvoff'].map((a) => `frame-anim-${a}`)]) {
       expect(COSMETIC_LOOKS[id], id).toBeDefined();
     }
     expect(NAME_COLORS['color-violet']).toBe('#9b7bff');
@@ -177,6 +177,7 @@ describe('stickers and cosmetics in chat', () => {
       .toEqual({ badge: '🐙', frameClass: 'hh-frame hh-frame--threespeak' });
     expect(chatLook(parseCosmetics({ equipped: { badge: 'badge-taco', frame: 'frame-anim-disco' } })))
       .toEqual({ badge: '🌮', frameClass: 'hh-frame hh-frame--anim-disco' });
+    expect(chatLook(parseCosmetics({ equipped: { frame: 'frame-anim-onair' } }))).toEqual({});
   });
 });
 

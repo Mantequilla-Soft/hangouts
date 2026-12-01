@@ -188,9 +188,13 @@ export const FRAME_CLASSES: Readonly<Record<string, string>> = {
   'frame-anim-glow': 'hh-frame hh-frame--anim-glow',
   'frame-anim-heartbeat': 'hh-frame hh-frame--anim-heartbeat',
   'frame-anim-disco': 'hh-frame hh-frame--anim-disco',
-  'frame-anim-onair': 'hh-frame hh-frame--anim-onair',
   'frame-anim-flicker': 'hh-frame hh-frame--anim-flicker',
   'frame-anim-beat': 'hh-frame hh-frame--anim-beat',
+  'frame-anim-flames': 'hh-frame hh-frame--anim-flames',
+  'frame-anim-glitch': 'hh-frame hh-frame--anim-glitch',
+  'frame-anim-scanlines': 'hh-frame hh-frame--anim-scanlines',
+  'frame-anim-static': 'hh-frame hh-frame--anim-static',
+  'frame-anim-tvoff': 'hh-frame hh-frame--anim-tvoff',
 };
 
 /** A profile theme (no longer sold: the 3Speak shop dropped themes 2026-12-01;
