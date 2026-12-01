@@ -150,6 +150,22 @@ export const BADGE_EMOJIS: Readonly<Record<string, string>> = {
   'badge-headphones': '🎧',
   'badge-pizza': '🍕',
   'badge-octopus': '🐙',
+  'badge-cat': '🐱',
+  'badge-dog': '🐶',
+  'badge-fox': '🦊',
+  'badge-panda': '🐼',
+  'badge-penguin': '🐧',
+  'badge-frog': '🐸',
+  'badge-owl': '🦉',
+  'badge-sloth': '🦥',
+  'badge-koala': '🐨',
+  'badge-hamster': '🐹',
+  'badge-burger': '🍔',
+  'badge-fries': '🍟',
+  'badge-hotdog': '🌭',
+  'badge-taco': '🌮',
+  'badge-donut': '🍩',
+  'badge-popcorn': '🍿',
 };
 
 /** An avatar frame: the class the SDK stylesheet draws (flat rings, no gradient). */
@@ -166,6 +182,15 @@ export const FRAME_CLASSES: Readonly<Record<string, string>> = {
   'frame-dashed': 'hh-frame hh-frame--dashed',
   'frame-dotted': 'hh-frame hh-frame--dotted',
   'frame-threespeak': 'hh-frame hh-frame--threespeak',
+  // Animated (still under prefers-reduced-motion).
+  'frame-anim-pulse': 'hh-frame hh-frame--anim-pulse',
+  'frame-anim-sonar': 'hh-frame hh-frame--anim-sonar',
+  'frame-anim-glow': 'hh-frame hh-frame--anim-glow',
+  'frame-anim-heartbeat': 'hh-frame hh-frame--anim-heartbeat',
+  'frame-anim-disco': 'hh-frame hh-frame--anim-disco',
+  'frame-anim-onair': 'hh-frame hh-frame--anim-onair',
+  'frame-anim-flicker': 'hh-frame hh-frame--anim-flicker',
+  'frame-anim-beat': 'hh-frame hh-frame--anim-beat',
 };
 
 /** A profile theme (no longer sold: the 3Speak shop dropped themes 2026-12-01;

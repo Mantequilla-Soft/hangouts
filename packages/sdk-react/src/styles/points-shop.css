@@ -70,6 +70,25 @@
 .hh-frame--dashed { outline: 2px dashed #13c4d6; outline-offset: 1px; }
 .hh-frame--dotted { outline: 2px dotted #f5b400; outline-offset: 1px; }
 .hh-frame--threespeak { box-shadow: 0 0 0 2px #13c4d6, 0 0 0 4px #ff5252; }
+/* Animated frames (frame-anim-*): flat rings whose size or colour moves; still
+   for anyone who asked for less motion. Same set as the 3Speak site, thinner. */
+.hh-frame--anim-pulse { box-shadow: 0 0 0 2px #ff5252, 0 0 0 2px rgba(255, 82, 82, 0.6); animation: hh-frame-pulse 1.6s ease-out infinite; }
+.hh-frame--anim-sonar { box-shadow: 0 0 0 2px #13c4d6, 0 0 0 2px rgba(19, 196, 214, 0.7), 0 0 0 2px rgba(19, 196, 214, 0.4); animation: hh-frame-sonar 2s ease-out infinite; }
+.hh-frame--anim-glow { box-shadow: 0 0 0 2px #13c4d6, 0 0 0 3px rgba(19, 196, 214, 0.15); animation: hh-frame-glow 1.4s ease-in-out infinite alternate; }
+.hh-frame--anim-heartbeat { box-shadow: 0 0 0 2px #ff5fa2; animation: hh-frame-heartbeat 1.3s ease-in-out infinite; }
+.hh-frame--anim-disco { box-shadow: 0 0 0 2px #f5b400; animation: hh-frame-disco 2.5s step-end infinite; }
+.hh-frame--anim-onair { box-shadow: 0 0 0 2px #ff3d4f; animation: hh-frame-onair 1s step-end infinite; }
+.hh-frame--anim-flicker { box-shadow: 0 0 0 1px #ffd23f, 0 0 0 3px #ff8a1f, 0 0 0 4px #ff3d2e; animation: hh-frame-flicker 0.9s linear infinite; }
+.hh-frame--anim-beat { box-shadow: 0 0 0 2px #13c4d6, 0 0 0 4px #ff5252; animation: hh-frame-beat 1.2s ease-in-out infinite; }
+@keyframes hh-frame-pulse { 0% { box-shadow: 0 0 0 2px #ff5252, 0 0 0 2px rgba(255, 82, 82, 0.6); } 100% { box-shadow: 0 0 0 2px #ff5252, 0 0 0 7px rgba(255, 82, 82, 0); } }
+@keyframes hh-frame-sonar { 0% { box-shadow: 0 0 0 2px #13c4d6, 0 0 0 2px rgba(19, 196, 214, 0.7), 0 0 0 2px rgba(19, 196, 214, 0.4); } 100% { box-shadow: 0 0 0 2px #13c4d6, 0 0 0 6px rgba(19, 196, 214, 0), 0 0 0 10px rgba(19, 196, 214, 0); } }
+@keyframes hh-frame-glow { 0% { box-shadow: 0 0 0 2px #13c4d6, 0 0 0 3px rgba(19, 196, 214, 0.15); } 100% { box-shadow: 0 0 0 2px #13c4d6, 0 0 0 5px rgba(19, 196, 214, 0.45); } }
+@keyframes hh-frame-heartbeat { 0% { box-shadow: 0 0 0 2px #ff5fa2; } 14% { box-shadow: 0 0 0 4px #ff5fa2; } 28% { box-shadow: 0 0 0 2px #ff5fa2; } 42% { box-shadow: 0 0 0 4px #ff5fa2; } 70% { box-shadow: 0 0 0 2px #ff5fa2; } 100% { box-shadow: 0 0 0 2px #ff5fa2; } }
+@keyframes hh-frame-disco { 0% { box-shadow: 0 0 0 2px #f5b400; } 20% { box-shadow: 0 0 0 2px #ff5fa2; } 40% { box-shadow: 0 0 0 2px #13c4d6; } 60% { box-shadow: 0 0 0 2px #2fbf68; } 80% { box-shadow: 0 0 0 2px #9b7bff; } 100% { box-shadow: 0 0 0 2px #f5b400; } }
+@keyframes hh-frame-onair { 0% { box-shadow: 0 0 0 2px #ff3d4f; } 50% { box-shadow: 0 0 0 2px rgba(255, 61, 79, 0.25); } 100% { box-shadow: 0 0 0 2px #ff3d4f; } }
+@keyframes hh-frame-flicker { 0% { box-shadow: 0 0 0 1px #ffd23f, 0 0 0 3px #ff8a1f, 0 0 0 4px #ff3d2e; } 25% { box-shadow: 0 0 0 1px #ff8a1f, 0 0 0 3px #ffd23f, 0 0 0 5px #ff3d2e; } 50% { box-shadow: 0 0 0 2px #ffd23f, 0 0 0 3px #ff3d2e, 0 0 0 4px #ff8a1f; } 75% { box-shadow: 0 0 0 1px #ff8a1f, 0 0 0 3px #ffd23f, 0 0 0 3px #ff3d2e; } 100% { box-shadow: 0 0 0 1px #ffd23f, 0 0 0 3px #ff8a1f, 0 0 0 4px #ff3d2e; } }
+@keyframes hh-frame-beat { 0% { box-shadow: 0 0 0 2px #13c4d6, 0 0 0 4px #ff5252; } 50% { box-shadow: 0 0 0 2px #ff5252, 0 0 0 4px #13c4d6; } 100% { box-shadow: 0 0 0 2px #13c4d6, 0 0 0 4px #ff5252; } }
+@media (prefers-reduced-motion: reduce) { [class*="hh-frame--anim-"] { animation: none; } }
 .hh-chat__msg-avatar.hh-frame { margin: 2px; }
 
 /* Profile themes, for a profile card or channel header: flat colours as
