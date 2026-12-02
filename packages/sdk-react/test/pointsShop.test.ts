@@ -162,12 +162,22 @@ describe('stickers and cosmetics in chat', () => {
 
   it('every cosmetic id has a look, and unknown equipped ids are ignored', () => {
     for (const id of ['color-gold', 'color-cyan', 'color-pink', 'color-green', 'color-violet', 'badge-flame', 'badge-star', 'badge-diamond', 'badge-crown',
-      'frame-gold', 'frame-neon', 'frame-rainbow', 'theme-midnight', 'theme-sunset', 'theme-forest']) {
+      'badge-rocket', 'badge-alien', 'badge-robot', 'badge-unicorn', 'badge-ghost', 'badge-dragon', 'badge-lightning', 'badge-mic',
+      'badge-clapper', 'badge-headphones', 'badge-pizza', 'badge-octopus',
+      'frame-gold', 'frame-neon', 'frame-rainbow', 'frame-silver', 'frame-ruby', 'frame-emerald', 'frame-neonpink', 'frame-fire',
+      'frame-ice', 'frame-dashed', 'frame-dotted', 'frame-threespeak', 'theme-midnight', 'theme-sunset', 'theme-forest',
+      ...['cat', 'dog', 'fox', 'panda', 'penguin', 'frog', 'owl', 'sloth', 'koala', 'hamster', 'burger', 'fries', 'hotdog', 'taco', 'donut', 'popcorn'].map((b) => `badge-${b}`),
+      ...['pulse', 'sonar', 'glow', 'heartbeat', 'disco', 'flicker', 'beat', 'flames', 'glitch', 'scanlines', 'static', 'tvoff'].map((a) => `frame-anim-${a}`)]) {
       expect(COSMETIC_LOOKS[id], id).toBeDefined();
     }
     expect(NAME_COLORS['color-violet']).toBe('#9b7bff');
     expect(parseCosmetics({ equipped: { color: 'color-nope', badge: 'color-gold' } }).equipped).toEqual({});
     expect(chatLook(parseCosmetics({ equipped: { badge: 'badge-star' } }))).toEqual({ badge: '⭐' });
+    expect(chatLook(parseCosmetics({ equipped: { badge: 'badge-octopus', frame: 'frame-threespeak' } })))
+      .toEqual({ badge: '🐙', frameClass: 'hh-frame hh-frame--threespeak' });
+    expect(chatLook(parseCosmetics({ equipped: { badge: 'badge-taco', frame: 'frame-anim-disco' } })))
+      .toEqual({ badge: '🌮', frameClass: 'hh-frame hh-frame--anim-disco' });
+    expect(chatLook(parseCosmetics({ equipped: { frame: 'frame-anim-onair' } }))).toEqual({});
   });
 });
 
