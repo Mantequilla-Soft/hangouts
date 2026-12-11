@@ -4903,7 +4903,19 @@ export function StandaloneStudio({ roomName, title, onEndRoom, shareUrl, isPremi
               <IconFlipCamera />
               <span className="hh-studio__rbtn-label">Flip</span>
             </button>
-            {/* The lens, Mirror and the stream's shape (Rotate) share one popup. */}
+            {/* The stream's shape, upright (9:16) or sideways (16:9), in one
+                tap. Only before going live: the shape is fixed once on air. */}
+            {streamState === 'standby' && (
+              <button
+                className="hh-studio__rbtn"
+                onClick={() => { setMobileSheet(null); void rotateStudio(); }}
+                title={portrait ? 'Stream sideways (wide picture)' : 'Stream upright (tall picture)'}
+              >
+                <IconRotate />
+                <span className="hh-studio__rbtn-label">Rotate</span>
+              </button>
+            )}
+            {/* The lens, Mirror and the stream's shape share one popup. */}
             <button
               className={`hh-studio__rbtn${mobileSheet === 'view' ? ' hh-studio__rbtn--on' : ''}`}
               onClick={() => { void refreshAudioInputs(); setMobileSheet((v) => (v === 'view' ? null : 'view')); }}

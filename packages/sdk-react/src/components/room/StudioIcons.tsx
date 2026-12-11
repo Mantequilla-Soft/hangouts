@@ -29,12 +29,13 @@ function Svg({ children, ...rest }: SVGProps<SVGSVGElement>) {
   );
 }
 
-/** Switch between front and back camera. */
+/** Switch between front and back camera: an arrow turning around a vertical
+ *  axis. */
 export const IconFlipCamera = (p: SVGProps<SVGSVGElement>) => (
   <Svg {...p}>
-    <path d="M3 12a9 9 0 0 1 15.5-6.2M21 12a9 9 0 0 1-15.5 6.2" />
-    <path d="M18 3v3h-3M6 21v-3h3" />
-    <circle cx="12" cy="12" r="3" />
+    <path d="M12 2v20" strokeDasharray="2 2.6" />
+    <path d="M7.25 17.2A9.5 6 0 1 1 16.75 17.2" />
+    <path d="M18.89 14.29l-2.14 2.91 3.5 0.85" />
   </Svg>
 );
 
@@ -68,12 +69,13 @@ export const IconBroadcast = (p: SVGProps<SVGSVGElement>) => (
 );
 
 
-/** Turn the stream between upright and sideways: a phone with a turn arrow. */
+/** Turn the stream between upright and sideways: two turning arrows (the
+ *  glyph Flip used to have). */
 export const IconRotate = (p: SVGProps<SVGSVGElement>) => (
   <Svg {...p}>
-    <rect x="8" y="3" width="8" height="14" rx="1.5" />
-    <path d="M4 14a8 8 0 0 0 8 7M19 9l1.5 3 1.5-3" />
-    <path d="M20.5 12A8.5 8.5 0 0 0 16 4.8" />
+    <path d="M3 12a9 9 0 0 1 15.5-6.2M21 12a9 9 0 0 1-15.5 6.2" />
+    <path d="M18 3v3h-3M6 21v-3h3" />
+    <circle cx="12" cy="12" r="3" />
   </Svg>
 );
 

@@ -6337,7 +6337,8 @@
   top: auto;
   right: auto;
   left: 50%;
-  bottom: max(3.75rem, calc(0.75rem + env(safe-area-inset-bottom, 0px)));
+  /* Level with the bottom of the rails. */
+  bottom: max(0.75rem, env(safe-area-inset-bottom, 0px));
   transform: translateX(-50%);
   white-space: nowrap;
 }
@@ -6349,15 +6350,11 @@
    enough layout for the rail to work unskinned. */
 .hh-studio__rail {
   position: absolute;
-  /* Android reports a ZERO safe-area inset for the gesture/navigation bar in
-     most cases, so env() alone leaves the buttons underneath it. max() keeps a
-     guaranteed clearance and still honours a real inset (iOS home indicator)
-     when the platform reports one. */
-  /* 3.75rem ≈ 60px clears an Android 3-button nav bar (~48px) / gesture pill
-     (~24px) — we request FULLSCREEN so Chrome reports a zero safe-area inset.
-     Add ~1 button-height on top so the bottom-most control isn't jammed against
-     the very edge of the screen (it read as a dead end). */
-  bottom: max(6.75rem, calc(3.75rem + env(safe-area-inset-bottom, 0px)));
+  /* Close to the bottom edge: outside full screen the browser already ends
+     above Android's navigation bar, and in full screen that bar is hidden, so
+     the old 60px+ clearance only left a dead band under the buttons. A real
+     inset (iOS home indicator) is still honoured. */
+  bottom: max(0.75rem, env(safe-area-inset-bottom, 0px));
   z-index: 30;
   display: flex;
   flex-direction: column;
