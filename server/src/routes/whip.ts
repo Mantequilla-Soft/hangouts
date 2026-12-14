@@ -8,6 +8,7 @@ import {
   startHeadlessStream, forwardWhipPatch, endWhipSession, getSessionByToken,
   isTemplateBusy, capCooldownRemaining, noteHeadlessRefusal,
 } from '../lib/headlessStreams.js';
+import { isRelayTestUser, relayPublish, relayUnpublish, relayPublicBase } from '../lib/gpuRelay.js';
 
 /**
  * WHIP endpoint for headless OBS streams.
@@ -26,6 +27,8 @@ import {
  */
 
 const SESSION_TOKEN_RE = /^[A-Za-z0-9_-]{16,64}$/;
+/** A GPU relay leg's id (lib/gpuRelay.ts openRelayLeg: 18 random bytes, base64url). */
+const RELAY_ID_RE = /^[A-Za-z0-9_-]{24}$/;
 const EXPOSE = 'Location, ETag, Link, Accept-Patch';
 
 function plain(reply: FastifyReply, status: number, message: string) {
@@ -78,8 +81,9 @@ export const whipRoutes: FastifyPluginAsync = async (fastify) => {
       // OBS is a Pro feature (lib/streamQuota.ts). OBS itself only shows a
       // generic connection error, so the reason also goes on the template card.
       // (Free hosts' one-stream-a-day limit used to sit here; with OBS Pro-only
-      // it can no longer apply on this path.)
-      if (!(await getUserStatus(owner)).premium) {
+      // it can no longer apply on this path.) GPU relay test accounts
+      // (GPU_RELAY_USERS, while the relay is on) may use OBS without Pro.
+      if (!(await getUserStatus(owner)).premium && !isRelayTestUser(owner)) {
         noteHeadlessRefusal(template._id.toHexString(), 'pro_required');
         return plain(reply, 403, OBS_PRO_MESSAGE);
       }
@@ -131,6 +135,45 @@ export const whipRoutes: FastifyPluginAsync = async (fastify) => {
     if (!res) return plain(reply, 404, 'No such session');
     for (const [k, v] of Object.entries(res.headers)) reply.header(k, v);
     return reply.code(res.status).send(res.body);
+  });
+
+  // ── GPU relay: the node's ffmpeg publishes the re-encoded stream here ──────
+  // (lib/gpuRelay.ts). Bearer = the node's token. Static `_relay` wins over
+  // /whip/:owner/:slug, and `_relay` can't be a Hive account anyway.
+  fastify.post('/whip/_relay/:rid', {
+    logLevel: 'warn',
+    config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
+    bodyLimit: 64 * 1024,
+  }, async (request, reply) => {
+    reply.header('Access-Control-Expose-Headers', EXPOSE);
+    const { rid } = request.params as { rid: string };
+    if (!RELAY_ID_RE.test(rid)) return plain(reply, 404, 'No such relay session');
+    const ct = (request.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+    if (ct !== 'application/sdp') return plain(reply, 415, 'Content-Type must be application/sdp');
+    const auth = request.headers.authorization ?? '';
+    const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+    if (!token) return plain(reply, 401, 'Missing node token');
+    const enc = (request.query as { enc?: unknown }).enc;
+    const res = await relayPublish(rid, token, request.body as string, typeof enc === 'string' ? enc : null);
+    if (!res.ok) return plain(reply, res.status, res.message);
+    for (const [k, v] of Object.entries(res.headers)) {
+      if (k !== 'content-type') reply.header(k, v);
+    }
+    reply.header('Location', `${relayPublicBase()}/whip/_relay/${rid}`);
+    return reply.code(res.status).type('application/sdp').send(res.answer);
+  });
+
+  fastify.delete('/whip/_relay/:rid', {
+    logLevel: 'warn',
+    config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
+  }, async (request, reply) => {
+    const { rid } = request.params as { rid: string };
+    if (!RELAY_ID_RE.test(rid)) return plain(reply, 404, 'No such relay session');
+    const auth = request.headers.authorization ?? '';
+    const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+    if (!token) return plain(reply, 401, 'Missing node token');
+    const status = await relayUnpublish(rid, token);
+    return status === 200 ? reply.code(200).send() : plain(reply, status, status === 401 ? 'Wrong node token' : 'No such relay session');
   });
 
   fastify.delete('/whip/s/:token', {

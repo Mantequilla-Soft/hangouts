@@ -6,6 +6,7 @@ import { sweepEndedRooms } from './lib/guestBans.js';
 import { sweepPublishStates } from './lib/streamVodPublish.js';
 import { startStreamStatsSampler } from './lib/streamStats.js';
 import { reconcileHeadlessRooms } from './lib/headlessStreams.js';
+import { startGpuRelay } from './lib/gpuRelay.js';
 import { sweepBacklogs, flushBacklog } from './lib/chatBacklog.js';
 import { reportPredictions, sweepPolls } from './lib/polls.js';
 import { sweepRaids } from './lib/raids.js';
@@ -41,8 +42,11 @@ startMemberAlerts((msg) => server.log.warn(msg));
 // Headless (OBS) streams live in an in-memory session map, which a restart
 // loses. Re-adopt any that are still publishing and tear down the rest — now,
 // and again on the 10-minute sweep below as a backstop for half-finished
-// teardowns.
-void reconcileHeadlessRooms();
+// teardowns. GPU relay boxes load first (a no-op while GPU_RELAY_MODE=off):
+// a re-adopted stream that went through one gets its relay leg back.
+void startGpuRelay()
+  .catch((err) => server.log.warn({ err }, 'GPU relay start failed'))
+  .finally(() => { void reconcileHeadlessRooms(); });
 
 // Periodic cleanup of in-memory maps that would otherwise grow unbounded:
 // guest IP registry (PII) + ban sets for rooms that self-expired, and settled

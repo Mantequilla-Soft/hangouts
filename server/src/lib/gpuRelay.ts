@@ -1,0 +1,955 @@
+import { randomBytes } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { config } from '../config.js';
+import { getUserStatus } from './users.js';
+import { getLiveDb } from './mongoDb.js';
+import {
+  hashStreamSecret, verifyStreamSecret, encryptStreamSecret, decryptStreamSecret,
+} from './streamSecrets.js';
+import * as vast from './vastClient.js';
+import type { VastOffer, VastInstance } from './vastClient.js';
+
+/**
+ * GPU relay for OBS streams (owner, 2026-12-14).
+ *
+ * An eligible streamer gets their own rented vast.ai GPU box ("node"). When OBS
+ * connects to /whip/<owner>/<slug> and the node is ready, headlessStreams.ts
+ * hands OBS's offer to the node instead of the ingress:
+ *
+ *   OBS ──WHIP──> node: MediaMTX (jitter buffer, NACK close to the streamer)
+ *                  └─ ffmpeg: decode, NVENC re-encode (CBR, 2 s keyframes), Opus
+ *                       └──WHIP──> this API /whip/_relay/<rid> ──> ingress
+ *
+ * The node never gets a LiveKit key: it publishes to our relay route with its
+ * own node token, and this server forwards that offer to the ingress, which
+ * already belongs to the stream. Nothing here may stop a stream: no ready node,
+ * a node that does not answer, or the relay switched off all mean OBS goes to
+ * the ingress directly, as before.
+ *
+ * Lifecycle of a node: renting → booting → ready → (destroying). It is rented
+ * when the streamer opens the OBS dock or the studio's OBS source (POST
+ * /gpu-relay/warm), or at an OBS connect that found no ready node (the stream
+ * then goes direct, a reconnect uses the node). Ready = the box called
+ * /gpu-relay/node/ready AND we reached its WHIP port. A node without a stream
+ * is destroyed GPU_RELAY_IDLE_MIN after its last use. A box that does not come
+ * up in GPU_RELAY_BOOT_TIMEOUT_MIN is destroyed and the next offer tried
+ * (some hosts never start the container).
+ *
+ * Multi-GPU hosts: NVIDIA's encoder in a container that got one GPU of several
+ * fails ("unsupported device", driver >= 565, still in 610). The node preloads
+ * gpu-relay-node/nvenc_onegpu.c, which hides the host's other GPUs from it.
+ *
+ * Node records live in Mongo (`gpu-relay-nodes`) so a restart finds its boxes
+ * again; at start every box with our label that has no record is destroyed.
+ */
+
+export type NodePhase = 'renting' | 'booting' | 'ready' | 'failed' | 'destroying';
+
+export interface RelayNode {
+  id: string;
+  owner: string;
+  phase: NodePhase;
+  instanceId: number | null;
+  machineId: number | null;
+  offerId: number | null;
+  gpu: string;
+  location: string;
+  /** Rent plus the host's bandwidth charges for one stream, USD per hour. */
+  usdHour: number;
+  cpuCores: number;
+  ip: string | null;
+  whipPort: number | null;
+  udpPort: number | null;
+  pubUser: string;
+  pubPass: string;
+  tokenHash: string;
+  /** Only between creation and the rent; never stored. */
+  token: string | null;
+  encoder: string | null;
+  /** The box reported its setup finished (POST /gpu-relay/node/ready). */
+  calledBack: boolean;
+  createdAt: number;
+  phaseAt: number;
+  rentedAt: number | null;
+  lastUsedAt: number;
+  lastCheckAt: number;
+  attempts: number;
+  /** Failed WHIP hand-offs in a row; two and the node is replaced. */
+  strikes: number;
+  /** Since when the box (after reporting ready) has not answered on its WHIP port. */
+  unreachableSince: number | null;
+  /** Round trip from this server to the box, ms (best of a few probes). */
+  rttMs: number | null;
+  error: string | null;
+}
+
+interface RelayLeg {
+  rid: string;
+  nodeId: string;
+  owner: string;
+  roomName: string;
+  streamKey: string;
+  /** The ingress WHIP resource the box's ffmpeg publishes to. */
+  ingressResourceUrl: string | null;
+  encoder: string | null;
+  createdAt: number;
+}
+
+const nodes = new Map<string, RelayNode>();
+const byOwner = new Map<string, string>();
+const legs = new Map<string, RelayLeg>();
+/** vast machine ids that failed us recently → until when to skip them. */
+const badMachines = new Map<number, number>();
+/** Nodes with a rent or check in flight (one at a time per node). */
+const busy = new Set<string>();
+
+const TICK_MS = 10_000;
+const READY_CHECK_MS = 60_000;
+const FAILED_KEEP_MS = 3 * 60_000;
+const BAD_MACHINE_MS = 24 * 60 * 60_000;
+const MAX_ATTEMPTS = 4;
+/** Offers pinged before renting (GPU_RELAY_MAX_RTT_MS set). */
+const PING_OFFERS = 8;
+/** A box that reported ready but whose WHIP port we can't reach this long is dropped. */
+const UNREACHABLE_MS = 60_000;
+/** An x264 fallback needs this many cores; with fewer the box must have NVENC. */
+const X264_MIN_CORES = 8;
+const NODE_IMAGE = 'nvidia/cuda:12.4.1-base-ubuntu22.04';
+/** GPUs without a video encoder. */
+const NO_NVENC_GPU = /\b(A100|A800|H100|H800|H200|GH200|B100|B200|A30|MI\d+)\b/i;
+const MIN_DRIVER_MAJOR = 570;
+const COLLECTION = 'gpu-relay-nodes';
+
+let timer: ReturnType<typeof setInterval> | null = null;
+let ticking = false;
+
+const log = {
+  info: (msg: string, detail?: Record<string, unknown>) => console.log(`[GpuRelay] ${msg}`, detail ? JSON.stringify(detail) : ''),
+  warn: (msg: string, err?: unknown) => console.warn(`[GpuRelay] ${msg}`, err instanceof Error ? err.message : (err ?? '')),
+};
+
+// ── switches ─────────────────────────────────────────────────────────────────
+
+export function relayEnabled(): boolean {
+  return config.GPU_RELAY_MODE !== 'off' && config.VAST_API_KEY !== '';
+}
+
+/** A GPU_RELAY_USERS account while the relay is on: may also use OBS without Pro. */
+export function isRelayTestUser(owner: string): boolean {
+  return relayEnabled() && config.GPU_RELAY_USERS.has(owner.toLowerCase());
+}
+
+export function isRelayEligible(owner: string, premium: boolean): boolean {
+  if (!relayEnabled()) return false;
+  if (config.GPU_RELAY_USERS.has(owner.toLowerCase())) return true;
+  return config.GPU_RELAY_MODE === 'pro' && premium;
+}
+
+export function relayPublicBase(): string {
+  if (config.GPU_RELAY_PUBLIC_BASE) return config.GPU_RELAY_PUBLIC_BASE.replace(/\/+$/, '');
+  return config.PUBLIC_WHIP_BASE.replace(/\/+$/, '').replace(/\/whip$/, '');
+}
+
+// ── offers ───────────────────────────────────────────────────────────────────
+
+/** GB one stream moves per hour in each direction (video plus ~160 kbps audio/overhead). */
+export function streamGbPerHour(kbps = config.GPU_RELAY_VIDEO_KBPS): number {
+  return ((kbps + 160) * 3600) / 8 / 1_000_000;
+}
+
+/** What an offer really costs per hour with one stream: rent + traffic in + traffic out. */
+export function offerUsdHour(o: VastOffer, kbps = config.GPU_RELAY_VIDEO_KBPS): number {
+  const gb = streamGbPerHour(kbps);
+  return o.dph_total + gb * Math.max(0, o.inet_up_cost ?? 0) + gb * Math.max(0, o.inet_down_cost ?? 0);
+}
+
+function countryOf(geo: string | null | undefined): string {
+  const m = /,\s*([A-Za-z]{2})\s*$/.exec(geo ?? '');
+  return m ? m[1].toUpperCase() : '';
+}
+
+function driverMajor(v: string | undefined): number {
+  const n = Number.parseInt(String(v ?? '').split('.')[0], 10);
+  return Number.isFinite(n) ? n : 0;
+}
+
+/** The vast search: one GPU, verified, fast enough uplink, room for our two ports. */
+export function offerQuery(): Record<string, unknown> {
+  return {
+    verified: { eq: true },
+    external: { eq: false },
+    rentable: { eq: true },
+    rented: { eq: false },
+    num_gpus: { eq: 1 },
+    direct_port_count: { gte: 4 },
+    inet_up: { gte: 100 },
+    inet_down: { gte: 100 },
+    reliability2: { gte: 0.97 },
+    cpu_cores_effective: { gte: 4 },
+    dph_total: { lte: config.GPU_RELAY_MAX_USD_HOUR },
+    order: [['dph_total', 'asc']],
+    type: 'on-demand',
+    limit: 300,
+    allocated_storage: 16,
+  };
+}
+
+/** Usable offers, cheapest real cost first. */
+export function rankOffers(offers: VastOffer[], now = Date.now()): VastOffer[] {
+  const countries = config.GPU_RELAY_COUNTRIES;
+  return offers
+    .filter((o) => {
+      if (NO_NVENC_GPU.test(o.gpu_name ?? '')) return false;
+      if (driverMajor(o.driver_version) < MIN_DRIVER_MAJOR) return false;
+      if (countries.length > 0 && !countries.includes(countryOf(o.geolocation))) return false;
+      const bad = badMachines.get(o.machine_id);
+      if (bad && bad > now) return false;
+      return offerUsdHour(o) <= config.GPU_RELAY_MAX_USD_HOUR;
+    })
+    .sort((a, b) => offerUsdHour(a) - offerUsdHour(b) || (b.reliability2 ?? 0) - (a.reliability2 ?? 0));
+}
+
+// ── node records ─────────────────────────────────────────────────────────────
+
+interface NodeDoc extends Omit<RelayNode, 'pubPass' | 'token'> {
+  _id: string;
+  pubPassEnc: string;
+}
+
+async function nodeCollection() {
+  const db = await getLiveDb();
+  return db ? db.collection<NodeDoc>(COLLECTION) : null;
+}
+
+async function persist(n: RelayNode): Promise<void> {
+  try {
+    const col = await nodeCollection();
+    if (!col) return;
+    const { pubPass, token: _token, ...rest } = n;
+    await col.replaceOne({ _id: n.id }, { ...rest, pubPassEnc: encryptStreamSecret(pubPass) }, { upsert: true });
+  } catch (err) {
+    log.warn(`saving node ${n.id} failed`, err);
+  }
+}
+
+async function forget(n: RelayNode): Promise<void> {
+  nodes.delete(n.id);
+  if (byOwner.get(n.owner) === n.id) byOwner.delete(n.owner);
+  try {
+    const col = await nodeCollection();
+    await col?.deleteOne({ _id: n.id });
+  } catch (err) {
+    log.warn(`deleting node record ${n.id} failed`, err);
+  }
+}
+
+function setPhase(n: RelayNode, phase: NodePhase, error: string | null = n.error): void {
+  n.phase = phase;
+  n.phaseAt = Date.now();
+  n.error = error;
+}
+
+function labelFor(id: string): string {
+  return `${config.GPU_RELAY_LABEL}:${id}`;
+}
+
+/** Our node id from a vast label, or null when the label is not ours. */
+export function nodeIdFromLabel(label: string | null | undefined): string | null {
+  const [prefix, id, ...rest] = String(label ?? '').split(':');
+  if (prefix !== config.GPU_RELAY_LABEL || !id || rest.length > 0) return null;
+  return id;
+}
+
+function newNode(owner: string): RelayNode {
+  const now = Date.now();
+  const token = randomBytes(32).toString('base64url');
+  return {
+    id: randomBytes(9).toString('base64url').replace(/[^A-Za-z0-9]/g, 'x'),
+    owner,
+    phase: 'renting',
+    instanceId: null, machineId: null, offerId: null,
+    gpu: '', location: '', usdHour: 0, cpuCores: 0,
+    ip: null, whipPort: null, udpPort: null,
+    pubUser: `obs${randomBytes(6).toString('hex')}`,
+    pubPass: randomBytes(24).toString('base64url'),
+    tokenHash: hashStreamSecret(token),
+    token,
+    encoder: null,
+    calledBack: false,
+    createdAt: now, phaseAt: now, rentedAt: null, lastUsedAt: now, lastCheckAt: 0,
+    attempts: 0, strikes: 0, unreachableSince: null, rttMs: null, error: null,
+  };
+}
+
+// ── the box's setup ──────────────────────────────────────────────────────────
+
+/**
+ * vast's onstart script: install the basics, fetch our setup script from this
+ * API (retrying: the API may not be reachable yet) and run it. Everything it
+ * needs comes in the container env (instanceEnv).
+ */
+export const ONSTART = [
+  '#!/bin/bash',
+  '# 3Speak GPU relay node: fetch and run the setup script from the API.',
+  'exec >>/root/relay-boot.log 2>&1',
+  'echo "== boot $(date -u)"',
+  'export DEBIAN_FRONTEND=noninteractive',
+  'for i in 1 2 3; do apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates xz-utils gcc libc6-dev >/dev/null && break; sleep 5; done',
+  'for i in $(seq 1 120); do curl -fsS --max-time 20 "$RELAY_PUBLIC_BASE/gpu-relay/node/bootstrap.sh" -o /root/relay-bootstrap.sh && break; sleep 5; done',
+  'exec bash /root/relay-bootstrap.sh',
+  '',
+].join('\n');
+
+function instanceEnv(n: RelayNode): Record<string, string> {
+  if (!n.token) throw new Error('node token gone');
+  return {
+    // Identity ports (>= 70000): vast picks a free port and maps it to the
+    // SAME number inside, so what MediaMTX advertises is what OBS reaches.
+    '-p 70000:70000/udp': '1',
+    '-p 70001:70001': '1',
+    // The CUDA base image asks the NVIDIA runtime for compute+utility only;
+    // NVENC/NVDEC (libnvidia-encode, libnvcuvid) come with "video".
+    NVIDIA_DRIVER_CAPABILITIES: 'all',
+    RELAY_NODE_ID: n.id,
+    RELAY_NODE_TOKEN: n.token,
+    RELAY_PUB_USER: n.pubUser,
+    RELAY_PUB_PASS: n.pubPass,
+    RELAY_PUBLIC_BASE: relayPublicBase(),
+    RELAY_VIDEO_KBPS: String(config.GPU_RELAY_VIDEO_KBPS),
+  };
+}
+
+/** The WHIP (tcp) and media (udp) identity ports of a running instance. */
+export function nodePorts(inst: Pick<VastInstance, 'ports'>): { whip: number; udp: number } | null {
+  let whip = 0;
+  let udp = 0;
+  for (const [key, maps] of Object.entries(inst.ports ?? {})) {
+    const [num, proto] = key.split('/');
+    const inside = Number(num);
+    const outside = Number(maps?.[0]?.HostPort);
+    // Identity mapping only (inside == outside): that is the pair we asked for.
+    if (!Number.isInteger(inside) || inside !== outside || inside === 22) continue;
+    if (proto === 'udp') udp = inside;
+    else if (proto === 'tcp') whip = inside;
+  }
+  return whip && udp ? { whip, udp } : null;
+}
+
+// ── renting and watching ─────────────────────────────────────────────────────
+
+/**
+ * Round trip to an address in ms (ICMP, best of three), or null when it does
+ * not answer or ping is missing. Offers carry the host's address before we
+ * rent, so far-away boxes can be skipped for free.
+ */
+function systemPing(ip: string): Promise<number | null> {
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    execFile('ping', ['-n', '-q', '-c', '3', '-i', '0.2', '-W', '2', ip], { timeout: 6000 }, (_err, stdout) => {
+      const m = /= ([\d.]+)\//.exec(String(stdout ?? ''));
+      resolve(m ? Math.round(Number(m[1])) : null);
+    });
+  });
+}
+let pingImpl: (ip: string) => Promise<number | null> = systemPing;
+
+/** Drop the offers that answer a ping from farther than GPU_RELAY_MAX_RTT_MS (silent ones stay). */
+async function nearOffers(offers: VastOffer[]): Promise<VastOffer[]> {
+  if (config.GPU_RELAY_MAX_RTT_MS <= 0) return offers;
+  const head = offers.slice(0, PING_OFFERS);
+  const rtts = await Promise.all(head.map((o) => (o.public_ipaddr ? pingImpl(o.public_ipaddr.trim()).catch(() => null) : Promise.resolve(null))));
+  const near = head.filter((o, i) => {
+    const rtt = rtts[i];
+    if (rtt !== null && rtt > config.GPU_RELAY_MAX_RTT_MS) {
+      log.info('skipping a far-away offer', { offer: o.id, location: o.geolocation, rttMs: rtt });
+      return false;
+    }
+    return true;
+  });
+  return [...near, ...offers.slice(PING_OFFERS)];
+}
+
+async function rent(n: RelayNode): Promise<void> {
+  n.attempts += 1;
+  setPhase(n, 'renting');
+  let offers: VastOffer[];
+  try {
+    offers = await nearOffers(rankOffers(await vast.searchOffers(offerQuery())));
+  } catch (err) {
+    log.warn(`offer search failed for node ${n.id}`, err);
+    return failNode(n, 'vast_unavailable');
+  }
+  for (const o of offers.slice(0, 5)) {
+    try {
+      const id = await vast.createInstance(o.id, {
+        image: NODE_IMAGE,
+        disk: 16,
+        label: labelFor(n.id),
+        env: instanceEnv(n),
+        onstart: ONSTART,
+        runtype: 'ssh_direc ssh_proxy',
+      });
+      n.instanceId = id;
+      n.offerId = o.id;
+      n.machineId = o.machine_id;
+      n.gpu = o.gpu_name;
+      n.location = o.geolocation ?? '';
+      n.usdHour = Math.round(offerUsdHour(o) * 1000) / 1000;
+      n.cpuCores = o.cpu_cores_effective ?? 0;
+      n.rentedAt = Date.now();
+      n.ip = null; n.whipPort = null; n.udpPort = null; n.calledBack = false; n.encoder = null;
+      n.unreachableSince = null; n.rttMs = null;
+      setPhase(n, 'booting', null);
+      log.info('rented', { node: n.id, owner: n.owner, instance: id, gpu: n.gpu, location: n.location, usdHour: n.usdHour });
+      await persist(n);
+      return;
+    } catch (err) {
+      log.warn(`rent of offer ${o.id} failed`, err);
+    }
+  }
+  return failNode(n, offers.length ? 'rent_failed' : 'no_offer');
+}
+
+async function failNode(n: RelayNode, error: string): Promise<void> {
+  log.info('failed', { node: n.id, owner: n.owner, error });
+  if (n.instanceId !== null) {
+    setPhase(n, 'destroying', error);
+    await destroyNode(n, error);
+  }
+  setPhase(n, 'failed', error);
+  n.token = null;
+  await persist(n);
+}
+
+/** This attempt's box is no good: drop it and rent another, up to MAX_ATTEMPTS. */
+async function retryNode(n: RelayNode, error: string): Promise<void> {
+  if (n.machineId !== null) badMachines.set(n.machineId, Date.now() + BAD_MACHINE_MS);
+  log.info('dropping box', { node: n.id, instance: n.instanceId, error, attempt: n.attempts });
+  if (n.instanceId !== null) {
+    const id = n.instanceId;
+    try {
+      await vast.destroyInstance(id);
+      n.instanceId = null;
+    } catch (err) {
+      log.warn(`destroy of instance ${id} failed`, err);
+      return failNode(n, error);
+    }
+  }
+  if (n.attempts >= MAX_ATTEMPTS || !n.token) return failNode(n, error);
+  await rent(n);
+}
+
+async function destroyNode(n: RelayNode, reason: string): Promise<void> {
+  if (n.instanceId === null) return;
+  try {
+    await vast.destroyInstance(n.instanceId);
+    log.info('destroyed', { node: n.id, owner: n.owner, instance: n.instanceId, reason });
+    n.instanceId = null;
+  } catch (err) {
+    // Stays in 'destroying'; the next tick tries again.
+    log.warn(`destroy of instance ${n.instanceId} failed`, err);
+  }
+}
+
+/**
+ * Reach the box's WHIP port: any HTTP answer means MediaMTX is up and the
+ * port is open from outside (some hosts' "direct" ports are not). Returns the
+ * round trip in ms (a plain HTTP request is about two: connect + request; the
+ * best of three), or null when unreachable.
+ */
+async function probe(n: RelayNode): Promise<number | null> {
+  if (!n.ip || !n.whipPort) return null;
+  let best: number | null = null;
+  for (let i = 0; i < 3; i++) {
+    const t0 = performance.now();
+    try {
+      await fetch(`http://${n.ip}:${n.whipPort}/`, { signal: AbortSignal.timeout(5000) });
+    } catch {
+      return null;
+    }
+    const rtt = (performance.now() - t0) / 2;
+    best = best === null ? rtt : Math.min(best, rtt);
+  }
+  return best === null ? null : Math.round(best);
+}
+
+function legsOf(nodeId: string): number {
+  let c = 0;
+  for (const l of legs.values()) if (l.nodeId === nodeId) c++;
+  return c;
+}
+
+async function checkNode(n: RelayNode, now: number): Promise<void> {
+  switch (n.phase) {
+    case 'renting':
+      return; // rent() is in flight or will be retried by ensure
+    case 'booting': {
+      if (n.rentedAt && now - n.rentedAt > config.GPU_RELAY_BOOT_TIMEOUT_MIN * 60_000) {
+        return retryNode(n, 'boot_timeout');
+      }
+      if (n.instanceId === null) return failNode(n, 'no_instance');
+      let inst: VastInstance | null;
+      try { inst = await vast.showInstance(n.instanceId); } catch (err) { log.warn('instance check failed', err); return; }
+      if (!inst) return retryNode(n, 'instance_gone');
+      if (inst.actual_status === 'exited' || /error/i.test(inst.status_msg ?? '')) {
+        return retryNode(n, 'box_error');
+      }
+      if (inst.actual_status === 'running' && inst.public_ipaddr) {
+        const ports = nodePorts(inst);
+        if (ports) {
+          n.ip = inst.public_ipaddr.trim();
+          n.whipPort = ports.whip;
+          n.udpPort = ports.udp;
+        }
+      }
+      if (n.calledBack && n.ip) {
+        if (n.encoder !== 'nvenc' && n.cpuCores < X264_MIN_CORES) return retryNode(n, 'no_nvenc');
+        const rtt = await probe(n);
+        if (rtt === null) {
+          n.unreachableSince ??= now;
+          if (now - n.unreachableSince > UNREACHABLE_MS) return retryNode(n, 'unreachable');
+          return;
+        }
+        n.unreachableSince = null;
+        n.rttMs = rtt;
+        if (config.GPU_RELAY_MAX_RTT_MS > 0 && rtt > config.GPU_RELAY_MAX_RTT_MS) {
+          log.info('box too far away', { node: n.id, location: n.location, rttMs: rtt });
+          return retryNode(n, 'too_far');
+        }
+        setPhase(n, 'ready', null);
+        n.token = null;
+        n.lastUsedAt = now;
+        n.lastCheckAt = now;
+        log.info('ready', { node: n.id, owner: n.owner, gpu: n.gpu, encoder: n.encoder, rttMs: rtt, bootSec: Math.round((now - (n.rentedAt ?? now)) / 1000) });
+        await persist(n);
+      }
+      return;
+    }
+    case 'ready': {
+      const inUse = legsOf(n.id) > 0;
+      const why = inUse ? null
+        : now - n.lastUsedAt > config.GPU_RELAY_IDLE_MIN * 60_000 ? 'idle'
+          : now - n.createdAt > config.GPU_RELAY_MAX_HOURS * 3_600_000 ? 'max_age'
+            : null;
+      if (why) {
+        setPhase(n, 'destroying', null);
+        await destroyNode(n, why);
+        if (n.instanceId === null) await forget(n);
+        return;
+      }
+      if (now - n.lastCheckAt >= READY_CHECK_MS && n.instanceId !== null) {
+        n.lastCheckAt = now;
+        let inst: VastInstance | null;
+        try { inst = await vast.showInstance(n.instanceId); } catch { return; }
+        if (!inst || inst.actual_status === 'exited') {
+          n.instanceId = inst ? n.instanceId : null;
+          return failNode(n, 'box_lost');
+        }
+      }
+      return;
+    }
+    case 'destroying':
+      if (n.instanceId !== null) await destroyNode(n, n.error ?? 'retry');
+      if (n.instanceId === null) await forget(n);
+      return;
+    case 'failed':
+      if (n.instanceId !== null) await destroyNode(n, 'failed');
+      if (now - n.phaseAt > FAILED_KEEP_MS) await forget(n);
+      return;
+  }
+}
+
+async function tick(): Promise<void> {
+  if (ticking) return;
+  ticking = true;
+  try {
+    const now = Date.now();
+    for (const n of [...nodes.values()]) {
+      if (busy.has(n.id)) continue;
+      busy.add(n.id);
+      try { await checkNode(n, now); } catch (err) { log.warn(`check of node ${n.id} failed`, err); } finally { busy.delete(n.id); }
+    }
+  } finally {
+    ticking = false;
+  }
+}
+
+function ensureTimer(): void {
+  if (timer) return;
+  timer = setInterval(() => { void tick(); }, TICK_MS);
+  timer.unref?.();
+}
+
+/**
+ * The owner's node, renting one if there is none (or only a failed one that
+ * has had its pause). Using a node (warm-up, stream) also restarts its idle
+ * clock. Never throws.
+ */
+export function ensureNode(owner: string): RelayNode | null {
+  if (!relayEnabled()) return null;
+  owner = owner.toLowerCase();
+  const id = byOwner.get(owner);
+  const existing = id ? nodes.get(id) : undefined;
+  if (existing && existing.phase !== 'failed' && existing.phase !== 'destroying') {
+    existing.lastUsedAt = Date.now();
+    return existing;
+  }
+  // A failed node keeps its error visible for a while before we try again.
+  if (existing && existing.phase === 'failed' && Date.now() - existing.phaseAt < 60_000) return existing;
+  const n = newNode(owner);
+  nodes.set(n.id, n);
+  byOwner.set(owner, n.id);
+  ensureTimer();
+  busy.add(n.id);
+  void rent(n)
+    .catch((err) => log.warn(`rent of node ${n.id} failed`, err))
+    .finally(() => busy.delete(n.id));
+  return n;
+}
+
+/** The owner's READY node for a stream starting now, else null (and warm one up). */
+export async function relayNodeForStream(owner: string, premium: boolean): Promise<RelayNode | null> {
+  if (!isRelayEligible(owner, premium)) return null;
+  const n = ensureNode(owner);
+  return n && n.phase === 'ready' ? n : null;
+}
+
+// ── the box's callbacks ──────────────────────────────────────────────────────
+
+/** POST /gpu-relay/node/ready from the box: its setup is done. */
+export async function nodeReady(nodeId: string, token: string, encoder: string, note = ''): Promise<'ok' | 'unknown' | 'denied'> {
+  const n = nodes.get(nodeId);
+  if (!n) return 'unknown';
+  if (!verifyStreamSecret(token, n.tokenHash)) return 'denied';
+  n.calledBack = true;
+  n.encoder = /^(nvenc|x264)$/.test(encoder) ? encoder : 'x264';
+  // Why the GPU encoder failed, when it did (the box's own test output).
+  const why = note.replace(/[^\w .,:()/=-]/g, ' ').slice(0, 200).trim();
+  log.info('box reports ready', { node: n.id, gpu: n.gpu, encoder: n.encoder, ...(why ? { note: why } : {}) });
+  await persist(n);
+  return 'ok';
+}
+
+// ── relay legs (one per stream connect) ──────────────────────────────────────
+
+export type RelayOpen =
+  | { ok: true; rid: string; status: number; answer: string; headers: Record<string, string>; resourceUrl: string | null; resourceAuth: string }
+  | { ok: false };
+
+const PASS_HEADERS = ['content-type', 'etag', 'link', 'accept-patch'];
+
+/**
+ * Hand OBS's offer to the node. The leg is registered first: the box's ffmpeg
+ * calls back as soon as OBS's media arrives. Failure = { ok: false } and the
+ * caller sends OBS to the ingress directly.
+ */
+export async function openRelayLeg(
+  n: RelayNode, o: { owner: string; roomName: string; streamKey: string; offerSdp: string },
+): Promise<RelayOpen> {
+  if (n.phase !== 'ready' || !n.ip || !n.whipPort) return { ok: false };
+  const rid = randomBytes(18).toString('base64url');
+  legs.set(rid, {
+    rid, nodeId: n.id, owner: o.owner, roomName: o.roomName, streamKey: o.streamKey,
+    ingressResourceUrl: null, encoder: null, createdAt: Date.now(),
+  });
+  const base = `http://${n.ip}:${n.whipPort}`;
+  const resourceAuth = `Basic ${Buffer.from(`${n.pubUser}:${n.pubPass}`).toString('base64')}`;
+  try {
+    const res = await fetch(`${base}/s-${rid}/whip`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/sdp', Authorization: resourceAuth },
+      body: o.offerSdp,
+      signal: AbortSignal.timeout(10_000),
+    });
+    const answer = await res.text();
+    if (!res.ok) throw new Error(`node answered ${res.status}`);
+    const loc = res.headers.get('location');
+    let resourceUrl: string | null = null;
+    if (loc) { try { resourceUrl = new URL(loc, `${base}/`).toString(); } catch { /* keep null */ } }
+    const headers: Record<string, string> = {};
+    for (const h of PASS_HEADERS) {
+      const v = res.headers.get(h);
+      if (v) headers[h] = v;
+    }
+    n.strikes = 0;
+    n.lastUsedAt = Date.now();
+    log.info('stream goes through the relay', { node: n.id, owner: o.owner, room: o.roomName });
+    return { ok: true, rid, status: res.status === 200 ? 201 : res.status, answer, headers, resourceUrl, resourceAuth };
+  } catch (err) {
+    legs.delete(rid);
+    n.strikes += 1;
+    log.warn(`node ${n.id} refused the stream (strike ${n.strikes}), going direct`, err);
+    if (n.strikes >= 2 && n.phase === 'ready') {
+      setPhase(n, 'destroying', 'node_unreachable');
+      void destroyNode(n, 'node_unreachable');
+    }
+    return { ok: false };
+  }
+}
+
+/**
+ * The stream ended or moved on: forget the leg, cut OBS's connection to the
+ * node (when we still have its session URL) and start the node's idle clock.
+ */
+export async function closeRelayLeg(rid: string, obsResource?: { url: string | null; auth: string | null }): Promise<void> {
+  const leg = legs.get(rid);
+  if (!leg) return;
+  legs.delete(rid);
+  const n = nodes.get(leg.nodeId);
+  if (n) n.lastUsedAt = Date.now();
+  if (obsResource?.url) {
+    await fetch(obsResource.url, {
+      method: 'DELETE',
+      headers: obsResource.auth ? { Authorization: obsResource.auth } : {},
+      signal: AbortSignal.timeout(5000),
+    }).catch(() => { /* the node going idle ends it anyway */ });
+  }
+}
+
+/** Restart reconcile: a re-adopted stream that went through a node keeps its leg. */
+export function adoptRelayLeg(l: { rid: string; nodeId: string; owner: string; roomName: string; streamKey: string }): boolean {
+  if (!nodes.has(l.nodeId) || legs.has(l.rid)) return false;
+  legs.set(l.rid, { ...l, ingressResourceUrl: null, encoder: null, createdAt: Date.now() });
+  return true;
+}
+
+/**
+ * Put public UDP host candidates first. ffmpeg's WHIP muxer takes the FIRST
+ * host candidate of the answer and gives up if it is TCP, or never connects
+ * when it is a private address.
+ */
+export function preferPublicUdpCandidates(sdp: string): string {
+  const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
+  const lines = sdp.split(eol);
+  const isCand = (l: string) => l.startsWith('a=candidate:');
+  const score = (l: string) => {
+    const f = l.slice('a=candidate:'.length).split(' ');
+    const udp = (f[2] ?? '').toLowerCase() === 'udp';
+    const addr = f[4] ?? '';
+    const isPrivate = /^(10\.|127\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|::1$|f[cd]|fe80)/i.test(addr) || addr.endsWith('.local');
+    // IPv4 before IPv6: most boxes have no IPv6 route, and the muxer tries only one.
+    const v6 = addr.includes(':');
+    return (udp ? 0 : 4) + (isPrivate ? 2 : 0) + (v6 ? 1 : 0);
+  };
+  const out: string[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    if (!isCand(lines[i])) { out.push(lines[i]); i++; continue; }
+    const block: string[] = [];
+    while (i < lines.length && isCand(lines[i])) block.push(lines[i++]);
+    // Stable: equal scores keep the ingress's order.
+    out.push(...block.map((l, k) => ({ l, k, s: score(l) })).sort((a, b) => a.s - b.s || a.k - b.k).map((x) => x.l));
+  }
+  return out.join(eol);
+}
+
+export type RelayPublishResult =
+  | { ok: true; status: number; answer: string; headers: Record<string, string> }
+  | { ok: false; status: number; message: string };
+
+function legForToken(rid: string, token: string): { leg: RelayLeg; node: RelayNode } | number {
+  const leg = legs.get(rid);
+  if (!leg) return 404;
+  const node = nodes.get(leg.nodeId);
+  if (!node) return 404;
+  if (!verifyStreamSecret(token, node.tokenHash)) return 401;
+  return { leg, node };
+}
+
+/** POST /whip/_relay/<rid> from the box's ffmpeg: on to the stream's ingress. */
+export async function relayPublish(rid: string, token: string, offerSdp: string, encoder: string | null): Promise<RelayPublishResult> {
+  const found = legForToken(rid, token);
+  if (typeof found === 'number') return { ok: false, status: found, message: found === 401 ? 'Wrong node token' : 'No such relay session' };
+  const { leg, node } = found;
+  // ffmpeg restarted: its old connection to the ingress goes first.
+  if (leg.ingressResourceUrl) {
+    await fetch(leg.ingressResourceUrl, { method: 'DELETE', signal: AbortSignal.timeout(5000) }).catch(() => { /* gone */ });
+    leg.ingressResourceUrl = null;
+  }
+  const base = config.INGRESS_WHIP_INTERNAL_URL.replace(/\/$/, '');
+  let res: Response;
+  try {
+    res = await fetch(`${base}/${encodeURIComponent(leg.streamKey)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/sdp' },
+      body: offerSdp,
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch (err) {
+    log.warn('ingress did not answer the relay', err);
+    return { ok: false, status: 502, message: 'The ingest server did not answer' };
+  }
+  const answer = await res.text();
+  if (!res.ok) {
+    log.warn(`ingress refused the relay (${res.status})`);
+    return { ok: false, status: res.status >= 500 ? 502 : res.status, message: answer.slice(0, 300) || 'Offer rejected' };
+  }
+  const loc = res.headers.get('location');
+  if (loc) { try { leg.ingressResourceUrl = new URL(loc, `${base}/`).toString(); } catch { /* keep null */ } }
+  if (encoder && /^(nvenc|x264)$/.test(encoder)) {
+    leg.encoder = encoder;
+    node.encoder = encoder;
+  }
+  node.lastUsedAt = Date.now();
+  const headers: Record<string, string> = {};
+  for (const h of PASS_HEADERS) {
+    const v = res.headers.get(h);
+    if (v) headers[h] = v;
+  }
+  log.info('relay publishing', { node: node.id, room: leg.roomName, encoder: leg.encoder });
+  return { ok: true, status: res.status === 200 ? 201 : res.status, answer: preferPublicUdpCandidates(answer), headers };
+}
+
+/** DELETE /whip/_relay/<rid>: the box's ffmpeg stopped. The stream itself goes on. */
+export async function relayUnpublish(rid: string, token: string): Promise<number> {
+  const found = legForToken(rid, token);
+  if (typeof found === 'number') return found;
+  const { leg } = found;
+  if (leg.ingressResourceUrl) {
+    await fetch(leg.ingressResourceUrl, { method: 'DELETE', signal: AbortSignal.timeout(5000) }).catch(() => { /* gone */ });
+    leg.ingressResourceUrl = null;
+  }
+  return 200;
+}
+
+// ── status for the streamer ──────────────────────────────────────────────────
+
+export type RelayState = 'off' | 'idle' | 'starting' | 'ready' | 'live' | 'failed';
+
+export interface RelayStatus {
+  enabled: boolean;
+  eligible: boolean;
+  state: RelayState;
+  /** When the current state began (ms since epoch). */
+  since: number | null;
+  gpu: string | null;
+  location: string | null;
+  encoder: string | null;
+  /** Machine-readable reason of a failure (no_offer, boot_timeout, ...). */
+  error: string | null;
+  /** Minutes until an unused ready node is switched off. */
+  idleMinutesLeft: number | null;
+}
+
+export async function getRelayStatus(owner: string): Promise<RelayStatus> {
+  owner = owner.toLowerCase();
+  const base: RelayStatus = {
+    enabled: relayEnabled(), eligible: false, state: 'off', since: null,
+    gpu: null, location: null, encoder: null, error: null, idleMinutesLeft: null,
+  };
+  if (!base.enabled) return base;
+  let premium = false;
+  if (!config.GPU_RELAY_USERS.has(owner) && config.GPU_RELAY_MODE === 'pro') {
+    try { premium = (await getUserStatus(owner)).premium; } catch { /* treat as not Pro */ }
+  }
+  base.eligible = isRelayEligible(owner, premium);
+  if (!base.eligible) return base;
+  const id = byOwner.get(owner);
+  const n = id ? nodes.get(id) : undefined;
+  if (!n || n.phase === 'destroying') return { ...base, state: 'idle' };
+  const live = legsOf(n.id) > 0;
+  const state: RelayState = n.phase === 'failed' ? 'failed'
+    : n.phase === 'ready' ? (live ? 'live' : 'ready')
+      : 'starting';
+  const idleLeft = state === 'ready'
+    ? Math.max(0, Math.ceil((config.GPU_RELAY_IDLE_MIN * 60_000 - (Date.now() - n.lastUsedAt)) / 60_000))
+    : null;
+  return {
+    ...base,
+    state,
+    since: n.phaseAt,
+    gpu: n.gpu || null,
+    location: n.location || null,
+    encoder: n.encoder,
+    error: n.phase === 'failed' ? n.error : null,
+    idleMinutesLeft: idleLeft,
+  };
+}
+
+/** POST /gpu-relay/warm: the streamer is about to go live. */
+export async function warmRelay(owner: string): Promise<RelayStatus> {
+  owner = owner.toLowerCase();
+  const status = await getRelayStatus(owner);
+  if (!status.eligible) return status;
+  ensureNode(owner);
+  return getRelayStatus(owner);
+}
+
+// ── start ────────────────────────────────────────────────────────────────────
+
+/**
+ * Boot: load our node records, destroy every labelled box we have no record
+ * of, and start the watch loop. A no-op while the relay is off.
+ */
+export async function startGpuRelay(): Promise<void> {
+  if (!relayEnabled()) return;
+  try {
+    const col = await nodeCollection();
+    for (const d of (await col?.find({}).toArray()) ?? []) {
+      let pubPass = '';
+      try { pubPass = decryptStreamSecret(d.pubPassEnc); } catch { /* key changed: the box is useless */ }
+      const { _id, pubPassEnc: _enc, ...rest } = d;
+      const n: RelayNode = {
+        ...rest, unreachableSince: rest.unreachableSince ?? null, rttMs: rest.rttMs ?? null,
+        id: _id, pubPass, token: null, lastCheckAt: 0,
+      };
+      // Caught mid-rent: the box may or may not exist; if it does, the stray
+      // sweep below destroys it. A box we can no longer talk to is replaced.
+      // A booting box can still finish: it has its token, we keep the hash
+      // (only a retry on another offer needs the token, and fails instead).
+      if (n.phase === 'renting') setPhase(n, 'failed', 'restart');
+      else if (!pubPass && n.instanceId !== null) setPhase(n, 'destroying', 'restart');
+      nodes.set(n.id, n);
+      if (n.phase !== 'destroying') byOwner.set(n.owner, n.id);
+      // A ready node gets a full idle period after the restart.
+      if (n.phase === 'ready') n.lastUsedAt = Date.now();
+    }
+  } catch (err) {
+    log.warn('loading node records failed', err);
+  }
+  try {
+    for (const inst of await vast.listInstances()) {
+      const id = nodeIdFromLabel(inst.label);
+      if (!id) continue;
+      const known = [...nodes.values()].some((n) => n.instanceId === inst.id);
+      if (!known) {
+        log.info('destroying a box we have no record of', { instance: inst.id, label: inst.label });
+        await vast.destroyInstance(inst.id).catch((err) => log.warn(`destroy of stray ${inst.id} failed`, err));
+      }
+    }
+  } catch (err) {
+    log.warn('stray sweep failed', err);
+  }
+  ensureTimer();
+  log.info('started', { mode: config.GPU_RELAY_MODE, nodes: nodes.size, publicBase: relayPublicBase() });
+}
+
+// ── test hooks ───────────────────────────────────────────────────────────────
+
+export function _resetGpuRelayForTests(): void {
+  nodes.clear(); byOwner.clear(); legs.clear(); badMachines.clear(); busy.clear();
+  pingImpl = systemPing;
+  if (timer) { clearInterval(timer); timer = null; }
+  ticking = false;
+}
+
+export async function _tickForTests(): Promise<void> {
+  await tick();
+}
+
+export function _setPingForTests(fn: ((ip: string) => Promise<number | null>) | null): void {
+  pingImpl = fn ?? systemPing;
+}
+
+export function _nodesForTests(): RelayNode[] {
+  return [...nodes.values()];
+}
+
+export function _legsForTests(): RelayLeg[] {
+  return [...legs.values()];
+}
+
+/** Wait for in-flight rents to settle (tests). */
+export async function _settleForTests(): Promise<void> {
+  for (let i = 0; i < 50 && busy.size > 0; i++) await new Promise((r) => setTimeout(r, 5));
+}

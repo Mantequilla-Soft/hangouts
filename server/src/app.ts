@@ -16,6 +16,7 @@ import { gameRoutes } from './routes/games.js';
 import { premiumRoutes } from './routes/premium.js';
 import { templateRoutes } from './routes/templates.js';
 import { whipRoutes } from './routes/whip.js';
+import { gpuRelayRoutes } from './routes/gpuRelay.js';
 import { highlightRoutes } from './routes/highlights.js';
 import { dvrRewindRoutes } from './routes/dvrRewind.js';
 import { podcastRoutes } from './routes/podcast.js';
@@ -67,6 +68,7 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
   await server.register(premiumRoutes);
   await server.register(templateRoutes);
   await server.register(whipRoutes);
+  await server.register(gpuRelayRoutes);
   // Highlight clips (H13), rewind (H14), record as podcast (H23).
   await server.register(highlightRoutes);
   await server.register(dvrRewindRoutes);

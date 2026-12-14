@@ -214,6 +214,7 @@ never write it directly. Every participant can read all of it.
 | `recordLayout`, `focusedIdentity`, `suppressScreenAutoFocus`, `chatOpen` | | Conference view state, so the recorder shows what the host sees. |
 | `recordBg`, `streamBg` | string | Backgrounds for the egress templates. |
 | `headless`, `templateId`, `watermark`, `whipSession` | | OBS-driven stream (see Templates). |
+| `gpuRelay` | `{ rid, nodeId }` | The OBS stream goes through a GPU relay box (see Templates). No address or credentials. |
 | `podcastLive` | | A podcast recording runs (`/streams` shows `podcast: true`). |
 | `eventId` | string | Room started from a scheduled event. |
 
@@ -547,6 +548,39 @@ The LiveKit stream key never leaves the server: OBS talks to `/whip/s/<token>`.
 `GET /templates/:id/status` shows the state; `GET /overlay/:key` lets an OBS chat
 dock find the live room. A restart re-adopts streams whose ingress still publishes.
 
+### GPU relay (optional)
+
+With `GPU_RELAY_MODE` on, an eligible streamer's OBS stream goes through a rented
+GPU box (vast.ai) on its way to the ingress. The box decodes what OBS sends and
+encodes it again on the GPU (NVENC; x264 on boxes with 8+ cores when the GPU
+encoder does not work) at a steady bitrate. OBS keeps its settings and still
+talks WHIP to `${PUBLIC_WHIP_BASE}/<owner>/<slug>`.
+
+- A box is rented when the client asks for it (`POST /gpu-relay/warm`, e.g. when
+  the streamer opens the OBS dialog or the dock) or when OBS connects. Booting takes
+  about five minutes. A stream that starts before the box is ready, or while it
+  fails, goes straight to the ingress as before and stays that way until OBS
+  reconnects.
+- `GET /gpu-relay/status` shows the streamer their box: `off`, `idle`, `starting`,
+  `ready`, `live` or `failed`, with the GPU, the rough location and the encoder.
+  Costs are never shown.
+- Offers are single GPUs from verified hosts, cheapest first with the host's
+  bandwidth charges included, up to `GPU_RELAY_MAX_USD_HOUR`. A box that does not
+  boot within `GPU_RELAY_BOOT_TIMEOUT_MIN`, cannot be reached from the API, or
+  answers from farther than `GPU_RELAY_MAX_RTT_MS` is destroyed and another machine
+  is tried (4 tries; a failed machine is skipped for 24 hours). Hosts' country
+  labels are often wrong, so offers are pinged before renting when
+  `GPU_RELAY_MAX_RTT_MS` is set.
+- A box nobody streams through is destroyed after `GPU_RELAY_IDLE_MIN`, any box
+  after `GPU_RELAY_MAX_HOURS`. Boxes carry the label `<GPU_RELAY_LABEL>:<node id>`;
+  at start the server destroys labelled boxes it has no record of.
+- The box fetches its setup from this API (`/gpu-relay/node/*`, pinned and
+  checksummed downloads) and reports ready with a token only it has. Its ffmpeg
+  publishes back through `/whip/_relay/<rid>`; the LiveKit stream key never leaves
+  the server. On hosts with several GPUs the NVIDIA encoder refuses to start inside
+  a container; the box builds and preloads `server/gpu-relay-node/nvenc_onegpu.c`,
+  which hides the GPUs it cannot see.
+
 ## Pro and quotas
 
 Pro = `premium: true` on the account's row in `embed-users` (set by the 3Speak
@@ -640,6 +674,17 @@ value). Required ones have no default.
 | `HLS_VIDEO_BITRATE` | `2000` kbps | HLS rendition bitrate. |
 | `CAPTIONS_ENABLED` | `false` | Live caption slots. |
 | `CAPTIONS_MAX_STREAMS`, `CAPTIONS_SLOT_TTL_SEC` | `3`, `90` | Caption slots at once; slot lifetime without renewal. |
+| `GPU_RELAY_MODE` | `off` | GPU relay for OBS streams: `off`, `allowlist` (only `GPU_RELAY_USERS`) or `pro` (every Pro account plus the list). Also off without `VAST_API_KEY`. |
+| `GPU_RELAY_USERS` | empty | Comma list of accounts that get the relay. In `allowlist` mode they may also use OBS without Pro (for testing). |
+| `VAST_API_KEY` | empty | vast.ai API key. Server-only secret. |
+| `GPU_RELAY_MAX_USD_HOUR` | `0.3` | Most a box may cost per hour, bandwidth for the stream included. |
+| `GPU_RELAY_IDLE_MIN`, `GPU_RELAY_MAX_HOURS` | `10`, `6` | Destroy a box nobody streams through; destroy any box after this. |
+| `GPU_RELAY_BOOT_TIMEOUT_MIN` | `6` | A box not ready by then is dropped and another machine tried. |
+| `GPU_RELAY_COUNTRIES` | empty | Comma list of ISO country codes for offers; empty = anywhere. |
+| `GPU_RELAY_MAX_RTT_MS` | `0` | Round trip from the API to a box; offers and booted boxes farther away are skipped. `0` = no limit. |
+| `GPU_RELAY_VIDEO_KBPS` | `6000` | Video bitrate the box sends on. |
+| `GPU_RELAY_PUBLIC_BASE` | empty (`PUBLIC_WHIP_BASE` without `/whip`) | Base URL the boxes reach this API on. |
+| `GPU_RELAY_LABEL` | `hangouts-relay` | Label prefix of this server's boxes (3 to 32 of `a-z 0-9 -`). Give each server its own when several share one vast.ai account. |
 | `POINTS_API_URL`, `POINTS_INTERNAL_SECRET` | | 3Speak Points are the checker's: its base URL and the shared secret (header `x-points-internal`) for its `/points/internal/*` routes, the proxied points routes, and the checker's calls to `/points-live/*` here. Either empty: earnings wait in `points-earn-outbox`, spends answer 503. |
 | `MEMBERSHIPS_API_URL` | | The checker that answers `/memberships/*` (member looks in chat, members-only chat and polls, new-member alerts). Empty: off. |
 
@@ -671,6 +716,7 @@ All in the database named by `MONGODB_URI`. The server creates its indexes on fi
 | `points-earn-outbox` | Live earnings (watch, chat, stream, raid, battle, boost minutes and the live awards) waiting for the checker; a row goes as soon as the checker answered for it. The points themselves are the checker's. | 7 days |
 | `points-live-waiting` | Points boosts and stakes whose burn waits for Magi, so their room effect still plays after a restart. | 1 day |
 | `raid-settings` | "Accept raids" opt-out per host. | none |
+| `gpu-relay-nodes` | GPU relay boxes (owner, phase, instance, address, encoder; the box's password encrypted, its token only as a hash). Removed when the box is destroyed. | none |
 | `stream-highlights` | Highlight moments per room. | 30 days |
 | `stream-clips` | Kept clips (file on disk). | `CLIP_KEEP_HOURS` |
 | `hangouts-events` | Scheduled events. | none |

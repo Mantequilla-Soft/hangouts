@@ -1,0 +1,485 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+
+// ── a fake vast.ai account ───────────────────────────────────────────────────
+const fake = vi.hoisted(() => ({
+  offers: [] as Record<string, unknown>[],
+  instances: new Map<number, Record<string, unknown>>(),
+  created: [] as { offerId: number; opts: Record<string, unknown> }[],
+  destroyed: [] as number[],
+  next: 1000,
+  searchFails: false,
+}));
+
+vi.mock('../../src/lib/vastClient.js', () => ({
+  VastError: class VastError extends Error {},
+  searchOffers: vi.fn(async () => {
+    if (fake.searchFails) throw new Error('down');
+    return fake.offers.map((o) => ({ ...o }));
+  }),
+  createInstance: vi.fn(async (offerId: number, opts: Record<string, unknown>) => {
+    const id = ++fake.next;
+    fake.created.push({ offerId, opts });
+    fake.instances.set(id, { id, label: opts.label, actual_status: 'loading', status_msg: '', public_ipaddr: null, ports: null });
+    return id;
+  }),
+  showInstance: vi.fn(async (id: number) => (fake.instances.has(id) ? { ...fake.instances.get(id) } : null)),
+  listInstances: vi.fn(async () => [...fake.instances.values()].map((i) => ({ ...i }))),
+  destroyInstance: vi.fn(async (id: number) => { fake.destroyed.push(id); fake.instances.delete(id); return true; }),
+}));
+
+vi.mock('../../src/lib/users.js', () => ({
+  isUserBanned: vi.fn().mockResolvedValue(false),
+  isUserPremium: vi.fn().mockResolvedValue(false),
+  getUserStatus: vi.fn(async (u: string) => ({ banned: false, premium: u === 'carol' })),
+}));
+
+import * as gr from '../../src/lib/gpuRelay.js';
+import { config } from '../../src/config.js';
+
+const saved = { ...config };
+const fetchMock = vi.fn();
+
+function offer(over: Record<string, unknown> = {}) {
+  return {
+    id: 1, machine_id: 11, gpu_name: 'RTX 3060 Ti', num_gpus: 1, dph_total: 0.07,
+    inet_up_cost: 0, inet_down_cost: 0, inet_up: 900, inet_down: 900,
+    geolocation: 'France, FR', reliability2: 0.99, cpu_cores_effective: 8,
+    direct_port_count: 50, driver_version: '595.99.02', verification: 'verified',
+    ...over,
+  };
+}
+
+/** The node token the server handed the box (only the box ever has it). */
+function tokenOf(i = fake.created.length - 1): string {
+  return (fake.created[i].opts.env as Record<string, string>).RELAY_NODE_TOKEN;
+}
+
+function bootInstance(id: number, ip = '192.0.2.37') {
+  const i = fake.instances.get(id)!;
+  i.actual_status = 'running';
+  i.public_ipaddr = ip;
+  i.ports = {
+    '22/tcp': [{ HostIp: '0.0.0.0', HostPort: '38960' }],
+    '38921/tcp': [{ HostIp: '0.0.0.0', HostPort: '38921' }],
+    '39254/udp': [{ HostIp: '0.0.0.0', HostPort: '39254' }],
+  };
+}
+
+async function readyNode(owner = 'badadib') {
+  gr.ensureNode(owner);
+  await gr._settleForTests();
+  const n = gr._nodesForTests().find((x) => x.owner === owner)!;
+  bootInstance(n.instanceId!);
+  expect(await gr.nodeReady(n.id, tokenOf(), 'nvenc')).toBe('ok');
+  await gr._tickForTests();
+  expect(n.phase).toBe('ready');
+  return n;
+}
+
+beforeEach(() => {
+  gr._resetGpuRelayForTests();
+  Object.assign(config, {
+    GPU_RELAY_MODE: 'allowlist', VAST_API_KEY: 'k', GPU_RELAY_USERS: new Set(['badadib']),
+    GPU_RELAY_MAX_USD_HOUR: 0.3, GPU_RELAY_COUNTRIES: [], GPU_RELAY_VIDEO_KBPS: 6000,
+    GPU_RELAY_IDLE_MIN: 10, GPU_RELAY_BOOT_TIMEOUT_MIN: 6, GPU_RELAY_MAX_HOURS: 6,
+    GPU_RELAY_PUBLIC_BASE: '', PUBLIC_WHIP_BASE: 'https://live.example/whip', GPU_RELAY_LABEL: 'hangouts-relay',
+    GPU_RELAY_MAX_RTT_MS: 0,
+  });
+  fake.offers = [offer()];
+  fake.instances.clear(); fake.created.length = 0; fake.destroyed.length = 0; fake.searchFails = false;
+  fetchMock.mockReset();
+  fetchMock.mockImplementation(async (url: string, init?: { method?: string }) => {
+    const u = String(url);
+    if (u.startsWith('http://192.0.2.37:38921/s-') && init?.method === 'POST') {
+      return new Response('v=0\r\nnode-answer\r\n', { status: 201, headers: { 'Content-Type': 'application/sdp', Location: `${new URL(u).pathname}/abc-uuid`, ETag: '"n1"' } });
+    }
+    if (u.startsWith('http://127.0.0.1:8086/w/') && init?.method === 'POST') {
+      return new Response('v=0\r\na=candidate:1 1 tcp 2 10.0.0.5 7881 typ host\r\na=candidate:2 1 udp 1 203.0.113.9 7882 typ host\r\n', {
+        status: 201, headers: { 'Content-Type': 'application/sdp', Location: '/w/LKKEY/RES9' },
+      });
+    }
+    return new Response('', { status: 404 });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  gr._resetGpuRelayForTests();
+  Object.assign(config, saved);
+});
+
+describe('switches', () => {
+  it('is off without a mode or without an API key, and then nobody is eligible', () => {
+    Object.assign(config, { GPU_RELAY_MODE: 'off' });
+    expect(gr.relayEnabled()).toBe(false);
+    expect(gr.isRelayEligible('badadib', true)).toBe(false);
+    expect(gr.isRelayTestUser('badadib')).toBe(false);
+    expect(gr.ensureNode('badadib')).toBeNull();
+    Object.assign(config, { GPU_RELAY_MODE: 'pro', VAST_API_KEY: '' });
+    expect(gr.relayEnabled()).toBe(false);
+  });
+
+  it('allowlist: only the listed accounts, Pro or not; pro: every Pro account plus the list', () => {
+    expect(gr.isRelayEligible('badadib', false)).toBe(true);
+    expect(gr.isRelayEligible('BadAdib', false)).toBe(true);
+    expect(gr.isRelayEligible('carol', true)).toBe(false);
+    expect(gr.isRelayTestUser('badadib')).toBe(true);
+    Object.assign(config, { GPU_RELAY_MODE: 'pro' });
+    expect(gr.isRelayEligible('carol', true)).toBe(true);
+    expect(gr.isRelayEligible('dave', false)).toBe(false);
+    expect(gr.isRelayEligible('badadib', false)).toBe(true);
+  });
+
+  it('the public base defaults to PUBLIC_WHIP_BASE without /whip', () => {
+    expect(gr.relayPublicBase()).toBe('https://live.example');
+    Object.assign(config, { GPU_RELAY_PUBLIC_BASE: 'https://relay.example/' });
+    expect(gr.relayPublicBase()).toBe('https://relay.example');
+  });
+});
+
+describe('offers', () => {
+  it('counts the host\'s bandwidth charges into the hourly cost', () => {
+    const gb = gr.streamGbPerHour(6000);
+    expect(gb).toBeCloseTo(2.77, 2);
+    expect(gr.offerUsdHour(offer({ dph_total: 0.05, inet_up_cost: 0.05, inet_down_cost: 0.02 }) as never)).toBeCloseTo(0.05 + gb * 0.07, 5);
+  });
+
+  it('drops GPUs without an encoder, old drivers, other countries and boxes over budget, cheapest real cost first', () => {
+    Object.assign(config, { GPU_RELAY_COUNTRIES: ['FR', 'DE'] });
+    const ranked = gr.rankOffers([
+      offer({ id: 1, gpu_name: 'A100 PCIE' }),
+      offer({ id: 2, driver_version: '560.35.03' }),
+      offer({ id: 3, geolocation: 'Nevada, US' }),
+      offer({ id: 4, dph_total: 0.05, inet_up_cost: 0.06, inet_down_cost: 0.04 }), // 0.05 + 0.277 > 0.3
+      offer({ id: 5, dph_total: 0.12 }),
+      offer({ id: 6, dph_total: 0.06, inet_up_cost: 0.01, geolocation: 'Germany, DE' }), // 0.0877
+      offer({ id: 7, geolocation: null }),
+    ] as never);
+    expect(ranked.map((o) => o.id)).toEqual([6, 5]);
+  });
+
+  it('asks vast for single-GPU, verified offers under the budget', () => {
+    const q = gr.offerQuery();
+    expect(q).toMatchObject({ num_gpus: { eq: 1 }, verified: { eq: true }, rentable: { eq: true }, dph_total: { lte: 0.3 } });
+  });
+});
+
+describe('instance details', () => {
+  it('takes the identity tcp/udp ports and ignores ssh and remapped ports', () => {
+    expect(gr.nodePorts({
+      ports: {
+        '22/tcp': [{ HostIp: '0.0.0.0', HostPort: '38960' }],
+        '8080/tcp': [{ HostIp: '0.0.0.0', HostPort: '41000' }],
+        '38921/tcp': [{ HostIp: '0.0.0.0', HostPort: '38921' }],
+        '39254/udp': [{ HostIp: '0.0.0.0', HostPort: '39254' }],
+      },
+    })).toEqual({ whip: 38921, udp: 39254 });
+    expect(gr.nodePorts({ ports: { '8189/udp': [{ HostIp: '0.0.0.0', HostPort: '30887' }] } })).toBeNull();
+    expect(gr.nodePorts({ ports: null })).toBeNull();
+  });
+
+  it('knows only its own label', () => {
+    expect(gr.nodeIdFromLabel('hangouts-relay:abc123')).toBe('abc123');
+    expect(gr.nodeIdFromLabel('hangouts-relay-test:abc123')).toBeNull();
+    expect(gr.nodeIdFromLabel('3speak-relay-test')).toBeNull();
+    expect(gr.nodeIdFromLabel(null)).toBeNull();
+  });
+
+  it('puts public IPv4 UDP candidates first, then IPv6, and keeps everything else', () => {
+    const sdp = [
+      'v=0', 'm=audio 9 UDP/TLS/RTP/SAVPF 111',
+      'a=candidate:1 1 tcp 2130706431 203.0.113.9 7881 typ host tcptype passive',
+      'a=candidate:6 1 udp 2130706432 2001:db8:c013:9771::1 7882 typ host',
+      'a=candidate:2 1 udp 2130706431 10.1.2.3 7882 typ host',
+      'a=candidate:3 1 udp 2130706430 203.0.113.9 7882 typ host',
+      'a=end-of-candidates', 'm=video 9 UDP/TLS/RTP/SAVPF 96',
+      'a=candidate:4 1 udp 1 172.20.0.1 7882 typ host',
+      'a=candidate:5 1 udp 1 198.51.100.7 7882 typ host', '',
+    ].join('\r\n');
+    const out = gr.preferPublicUdpCandidates(sdp).split('\r\n');
+    expect(out.filter((l) => l.startsWith('a=candidate:')).map((l) => l.split(' ')[0])).toEqual([
+      'a=candidate:3', 'a=candidate:6', 'a=candidate:2', 'a=candidate:1', 'a=candidate:5', 'a=candidate:4',
+    ]);
+    expect(out.length).toBe(sdp.split('\r\n').length);
+    expect(out[out.length - 1]).toBe('');
+  });
+});
+
+describe('node lifecycle', () => {
+  it('rents the cheapest usable offer with identity ports, our label and the box env', async () => {
+    fake.offers = [offer({ id: 1, dph_total: 0.2 }), offer({ id: 2, dph_total: 0.08, machine_id: 22 })];
+    const n = gr.ensureNode('badadib')!;
+    await gr._settleForTests();
+    expect(n.phase).toBe('booting');
+    expect(fake.created).toHaveLength(1);
+    const { offerId, opts } = fake.created[0];
+    expect(offerId).toBe(2);
+    expect(opts.label).toBe(`hangouts-relay:${n.id}`);
+    const env = opts.env as Record<string, string>;
+    expect(env['-p 70000:70000/udp']).toBe('1');
+    expect(env['-p 70001:70001']).toBe('1');
+    expect(env.NVIDIA_DRIVER_CAPABILITIES).toBe('all');
+    expect(env.RELAY_PUBLIC_BASE).toBe('https://live.example');
+    expect(env.RELAY_NODE_ID).toBe(n.id);
+    expect(env.RELAY_NODE_TOKEN.length).toBeGreaterThan(30);
+    expect(String(opts.onstart)).toContain('/gpu-relay/node/bootstrap.sh');
+    // The same node again, not a second box.
+    expect(gr.ensureNode('badadib')).toBe(n);
+    expect(fake.created).toHaveLength(1);
+  });
+
+  it('is ready only after the box called back with its token AND its WHIP port answers', async () => {
+    const n = gr.ensureNode('badadib')!;
+    await gr._settleForTests();
+    bootInstance(n.instanceId!);
+    await gr._tickForTests();
+    expect(n.phase).toBe('booting');
+    expect(n.ip).toBe('192.0.2.37');
+    expect(n.whipPort).toBe(38921);
+    expect(await gr.nodeReady(n.id, 'wrong-token', 'nvenc')).toBe('denied');
+    expect(await gr.nodeReady('nope', tokenOf(), 'nvenc')).toBe('unknown');
+    expect(await gr.nodeReady(n.id, tokenOf(), 'nvenc')).toBe('ok');
+    fetchMock.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+    await gr._tickForTests();
+    expect(n.phase).toBe('booting');
+    await gr._tickForTests();
+    expect(n.phase).toBe('ready');
+    expect(n.encoder).toBe('nvenc');
+    expect(fetchMock).toHaveBeenCalledWith('http://192.0.2.37:38921/', expect.anything());
+  });
+
+  it('drops a box that reports ready but cannot be reached from here, and one that is too far away', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    fake.offers = [offer({ id: 1, machine_id: 11 }), offer({ id: 2, machine_id: 22, dph_total: 0.09 }), offer({ id: 3, machine_id: 33, dph_total: 0.1 })];
+    const n = gr.ensureNode('badadib')!;
+    await gr._settleForTests();
+    bootInstance(n.instanceId!);
+    await gr.nodeReady(n.id, tokenOf(0), 'nvenc');
+    fetchMock.mockImplementation(async () => { throw new Error('ECONNREFUSED'); });
+    await gr._tickForTests();
+    expect(n.phase).toBe('booting');
+    vi.setSystemTime(Date.now() + 61_000);
+    await gr._tickForTests();
+    expect(fake.destroyed).toHaveLength(1);
+    expect(fake.created.map((c) => c.offerId)).toEqual([1, 2]);
+    expect(n.phase).toBe('booting');
+    // The second box answers, but from the other side of the world.
+    Object.assign(config, { GPU_RELAY_MAX_RTT_MS: 50 });
+    fetchMock.mockImplementation(async () => new Response('', { status: 404 }));
+    const slow = vi.spyOn(performance, 'now');
+    let t = 0;
+    slow.mockImplementation(() => (t += 200));
+    bootInstance(n.instanceId!);
+    await gr.nodeReady(n.id, tokenOf(1), 'nvenc');
+    await gr._tickForTests();
+    slow.mockRestore();
+    expect(fake.destroyed).toHaveLength(2);
+    expect(fake.created.map((c) => c.offerId)).toEqual([1, 2, 3]);
+    expect(n.phase).toBe('booting');
+    Object.assign(config, { GPU_RELAY_MAX_RTT_MS: 0 });
+  });
+
+  it('drops a box that does not come up in time and rents another machine; gives up after four', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    fake.offers = [1, 2, 3, 4, 5].map((id) => offer({ id, machine_id: id * 11, dph_total: 0.07 + id / 100 }));
+    const n = gr.ensureNode('badadib')!;
+    await gr._settleForTests();
+    const first = n.instanceId!;
+    vi.setSystemTime(Date.now() + 7 * 60_000);
+    await gr._tickForTests();
+    expect(fake.destroyed).toContain(first);
+    expect(fake.created.map((c) => c.offerId)).toEqual([1, 2]);
+    expect(n.phase).toBe('booting');
+    for (let i = 0; i < 3; i++) {
+      vi.setSystemTime(Date.now() + 7 * 60_000);
+      await gr._tickForTests();
+    }
+    expect(fake.created.map((c) => c.offerId)).toEqual([1, 2, 3, 4]);
+    expect(n.phase).toBe('failed');
+    expect(n.error).toBe('boot_timeout');
+    expect(fake.instances.size).toBe(0);
+  });
+
+  it('skips offers whose host answers a ping from too far away before renting anything', async () => {
+    Object.assign(config, { GPU_RELAY_MAX_RTT_MS: 60 });
+    fake.offers = [
+      offer({ id: 1, machine_id: 11, dph_total: 0.05, public_ipaddr: '198.51.100.200' }),
+      offer({ id: 2, machine_id: 22, dph_total: 0.06, public_ipaddr: '203.0.113.7' }),
+      offer({ id: 3, machine_id: 33, dph_total: 0.07, public_ipaddr: '198.51.100.4' }),
+    ];
+    const pinged: string[] = [];
+    gr._setPingForTests(async (ip) => {
+      pinged.push(ip);
+      return ip === '198.51.100.200' ? 240 : ip === '203.0.113.7' ? null : 30;
+    });
+    const n = gr.ensureNode('badadib')!;
+    await gr._settleForTests();
+    // The far one is skipped; one that does not answer ICMP is still tried (the box's own probe decides).
+    expect(fake.created.map((c) => c.offerId)).toEqual([2]);
+    expect(pinged.sort()).toEqual(['198.51.100.200', '198.51.100.4', '203.0.113.7']);
+    expect(n.phase).toBe('booting');
+  });
+
+  it('does not ping offers at all while no round-trip limit is set', async () => {
+    const ping = vi.fn(async () => 999);
+    gr._setPingForTests(ping);
+    fake.offers = [offer({ public_ipaddr: '198.51.100.200' })];
+    gr.ensureNode('badadib');
+    await gr._settleForTests();
+    expect(ping).not.toHaveBeenCalled();
+    expect(fake.created).toHaveLength(1);
+  });
+
+  it('logs why the box fell back from the GPU encoder, cleaned of anything odd', async () => {
+    const spy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const n = gr.ensureNode('badadib')!;
+    await gr._settleForTests();
+    await gr.nodeReady(n.id, tokenOf(), 'x264', 'OpenEncodeSessionEx failed: unsupported device (2)\n"; rm -rf /<script>' + 'x'.repeat(400));
+    const line = spy.mock.calls.map((c) => c.join(' ')).find((l) => l.includes('box reports ready'))!;
+    spy.mockRestore();
+    expect(line).toContain('unsupported device (2)');
+    expect(line).not.toMatch(/[<>;"]\s*rm|<script>/);
+    const note = JSON.parse(line.slice(line.indexOf('{'))).note as string;
+    expect(note.length).toBeLessThanOrEqual(200);
+    expect(note).not.toMatch(/[<>;\n"]/);
+  });
+
+  it('refuses a box without a working GPU encoder unless it has the cores for x264', async () => {
+    fake.offers = [offer({ id: 1, machine_id: 11, cpu_cores_effective: 4 }), offer({ id: 2, machine_id: 22, cpu_cores_effective: 4, dph_total: 0.08 })];
+    const n = gr.ensureNode('badadib')!;
+    await gr._settleForTests();
+    bootInstance(n.instanceId!);
+    await gr.nodeReady(n.id, tokenOf(), 'x264');
+    await gr._tickForTests();
+    expect(fake.created.map((c) => c.offerId)).toEqual([1, 2]);
+    expect(n.phase).toBe('booting');
+  });
+
+  it('fails cleanly when there is no offer or vast is down', async () => {
+    fake.offers = [offer({ gpu_name: 'H100 SXM' })];
+    const n = gr.ensureNode('badadib')!;
+    await gr._settleForTests();
+    expect(n.phase).toBe('failed');
+    expect(n.error).toBe('no_offer');
+    gr._resetGpuRelayForTests();
+    fake.searchFails = true;
+    const m = gr.ensureNode('badadib')!;
+    await gr._settleForTests();
+    expect(m.error).toBe('vast_unavailable');
+  });
+
+  it('destroys an unused ready box after the idle time, never one that carries a stream', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const n = await readyNode();
+    const leg = await gr.openRelayLeg(n, { owner: 'badadib', roomName: 'r1', streamKey: 'LKKEY', offerSdp: 'v=0' });
+    expect(leg.ok).toBe(true);
+    vi.setSystemTime(Date.now() + 30 * 60_000);
+    await gr._tickForTests();
+    expect(n.phase).toBe('ready');
+    await gr.closeRelayLeg((leg as { rid: string }).rid);
+    vi.setSystemTime(Date.now() + 11 * 60_000);
+    await gr._tickForTests();
+    expect(fake.destroyed).toEqual([n.instanceId ?? fake.destroyed[0]]);
+    expect(gr._nodesForTests()).toHaveLength(0);
+  });
+});
+
+describe('relay legs', () => {
+  it('hands OBS\'s offer to the node with its credentials and returns the node\'s answer', async () => {
+    const n = await readyNode();
+    const r = await gr.openRelayLeg(n, { owner: 'badadib', roomName: 'r1', streamKey: 'LKKEY', offerSdp: 'v=0 obs' });
+    if (!r.ok) throw new Error('expected ok');
+    expect(r.rid).toMatch(/^[A-Za-z0-9_-]{24}$/);
+    expect(r.answer).toContain('node-answer');
+    expect(r.resourceUrl).toBe(`http://192.0.2.37:38921/s-${r.rid}/whip/abc-uuid`);
+    const [url, init] = fetchMock.mock.calls.find(([u]) => String(u).includes('/s-'))!;
+    expect(url).toBe(`http://192.0.2.37:38921/s-${r.rid}/whip`);
+    const auth = (init as { headers: Record<string, string> }).headers.Authorization;
+    expect(Buffer.from(auth.replace('Basic ', ''), 'base64').toString()).toBe(`${n.pubUser}:${n.pubPass}`);
+  });
+
+  it('a node that refuses twice is replaced, and the caller goes direct', async () => {
+    const n = await readyNode();
+    fetchMock.mockImplementation(async () => new Response('nope', { status: 500 }));
+    expect((await gr.openRelayLeg(n, { owner: 'badadib', roomName: 'r1', streamKey: 'K', offerSdp: 'v=0' })).ok).toBe(false);
+    expect(n.phase).toBe('ready');
+    expect((await gr.openRelayLeg(n, { owner: 'badadib', roomName: 'r1', streamKey: 'K', offerSdp: 'v=0' })).ok).toBe(false);
+    expect(n.phase).toBe('destroying');
+    expect(gr._legsForTests()).toHaveLength(0);
+  });
+
+  it('forwards the box\'s ffmpeg to the stream\'s ingress, with the node token only', async () => {
+    const n = await readyNode();
+    const r = await gr.openRelayLeg(n, { owner: 'badadib', roomName: 'r1', streamKey: 'LKKEY', offerSdp: 'v=0' });
+    if (!r.ok) throw new Error('expected ok');
+    expect(await gr.relayPublish('x'.repeat(24), tokenOf(), 'v=0', null)).toMatchObject({ ok: false, status: 404 });
+    expect(await gr.relayPublish(r.rid, 'stolen', 'v=0', null)).toMatchObject({ ok: false, status: 401 });
+    const res = await gr.relayPublish(r.rid, tokenOf(), 'v=0 ffmpeg', 'nvenc');
+    if (!res.ok) throw new Error('expected ok');
+    expect(fetchMock).toHaveBeenCalledWith('http://127.0.0.1:8086/w/LKKEY', expect.objectContaining({ method: 'POST', body: 'v=0 ffmpeg' }));
+    // ffmpeg takes the first host candidate: the public UDP one now leads.
+    expect(res.answer.indexOf('udp 1 203.0.113.9')).toBeLessThan(res.answer.indexOf('tcp 2 10.0.0.5'));
+    expect(gr._legsForTests()[0].encoder).toBe('nvenc');
+    // ffmpeg restarted: the old ingress connection is deleted before the new one.
+    await gr.relayPublish(r.rid, tokenOf(), 'v=0 again', 'nvenc');
+    const methods = fetchMock.mock.calls.filter(([u]) => String(u).startsWith('http://127.0.0.1:8086/')).map(([u, i]) => `${(i as { method: string }).method} ${u}`);
+    expect(methods).toEqual([
+      'POST http://127.0.0.1:8086/w/LKKEY',
+      'DELETE http://127.0.0.1:8086/w/LKKEY/RES9',
+      'POST http://127.0.0.1:8086/w/LKKEY',
+    ]);
+    expect(await gr.relayUnpublish(r.rid, tokenOf())).toBe(200);
+    expect(await gr.relayUnpublish(r.rid, 'stolen')).toBe(401);
+  });
+
+  it('closing a leg cuts OBS off the node and keeps the node for its idle time', async () => {
+    const n = await readyNode();
+    const r = await gr.openRelayLeg(n, { owner: 'badadib', roomName: 'r1', streamKey: 'K', offerSdp: 'v=0' });
+    if (!r.ok) throw new Error('expected ok');
+    expect((await gr.getRelayStatus('badadib')).state).toBe('live');
+    await gr.closeRelayLeg(r.rid, { url: r.resourceUrl, auth: r.resourceAuth });
+    expect(fetchMock).toHaveBeenCalledWith(r.resourceUrl, expect.objectContaining({ method: 'DELETE', headers: { Authorization: r.resourceAuth } }));
+    const st = await gr.getRelayStatus('badadib');
+    expect(st.state).toBe('ready');
+    expect(st.idleMinutesLeft).toBe(10);
+  });
+});
+
+describe('status', () => {
+  it('tells the streamer what their box is doing, and nothing to anyone else', async () => {
+    expect(await gr.getRelayStatus('dave')).toMatchObject({ enabled: true, eligible: false, state: 'off' });
+    expect(await gr.getRelayStatus('badadib')).toMatchObject({ eligible: true, state: 'idle' });
+    const st = await gr.warmRelay('badadib');
+    await gr._settleForTests();
+    expect(st.state).toBe('starting');
+    const after = await gr.getRelayStatus('badadib');
+    expect(after).toMatchObject({ state: 'starting', gpu: 'RTX 3060 Ti', location: 'France, FR' });
+    expect(after).not.toHaveProperty('usdHour');
+    expect(await gr.warmRelay('dave')).toMatchObject({ eligible: false });
+    expect(fake.created).toHaveLength(1);
+  });
+
+  it('pro mode asks whether the streamer is Pro', async () => {
+    Object.assign(config, { GPU_RELAY_MODE: 'pro' });
+    expect(await gr.getRelayStatus('carol')).toMatchObject({ eligible: true, state: 'idle' });
+    expect(await gr.getRelayStatus('dave')).toMatchObject({ eligible: false });
+  });
+});
+
+describe('start', () => {
+  it('destroys boxes with our label that it has no record of, and nobody else\'s', async () => {
+    fake.instances.set(1, { id: 1, label: 'hangouts-relay:ghost1' });
+    fake.instances.set(2, { id: 2, label: 'hangouts-relay-test:other' });
+    fake.instances.set(3, { id: 3, label: 'motiongraphics-render' });
+    await gr.startGpuRelay();
+    expect(fake.destroyed).toEqual([1]);
+  });
+
+  it('does nothing at all while off', async () => {
+    Object.assign(config, { GPU_RELAY_MODE: 'off' });
+    fake.instances.set(1, { id: 1, label: 'hangouts-relay:ghost1' });
+    await gr.startGpuRelay();
+    expect(fake.destroyed).toEqual([]);
+  });
+});

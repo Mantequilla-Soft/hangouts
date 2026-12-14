@@ -230,3 +230,44 @@ describe('WHIP session URL', () => {
     expect(res.statusCode).toBe(404);
   });
 });
+
+describe('GPU relay on the WHIP routes', () => {
+  async function withRelay<T>(fn: () => Promise<T>): Promise<T> {
+    const { config } = await import('../../src/config.js');
+    const saved = { m: config.GPU_RELAY_MODE, k: config.VAST_API_KEY, u: config.GPU_RELAY_USERS };
+    Object.assign(config, { GPU_RELAY_MODE: 'allowlist', VAST_API_KEY: 'k', GPU_RELAY_USERS: new Set(['alice']) });
+    try { return await fn(); } finally {
+      Object.assign(config, { GPU_RELAY_MODE: saved.m, VAST_API_KEY: saved.k, GPU_RELAY_USERS: saved.u });
+    }
+  }
+
+  it('lets a relay test account stream from OBS without Pro while the relay is on, and only then', async () => {
+    const users = await import('../../src/lib/users.js');
+    vi.mocked(users.getUserStatus).mockResolvedValue({ banned: false, premium: false });
+    expect((await connect('/whip/alice/morning-show')).statusCode).toBe(403);
+    const res = await withRelay(() => connect('/whip/alice/morning-show'));
+    expect(res.statusCode).toBe(201);
+  });
+
+  it('the relay route wants a well-formed id, an SDP body and the node token', async () => {
+    const post = (rid: string, headers: Record<string, string>) => app.inject({
+      method: 'POST', url: `/whip/_relay/${rid}`, headers, payload: SDP, remoteAddress: ip,
+    });
+    const rid = 'A'.repeat(24);
+    expect((await post('short', { 'content-type': 'application/sdp', authorization: 'Bearer t' })).statusCode).toBe(404);
+    expect((await post(rid, { 'content-type': 'text/plain', authorization: 'Bearer t' })).statusCode).toBe(415);
+    expect((await post(rid, { 'content-type': 'application/sdp' })).statusCode).toBe(401);
+    // Unknown leg (lib/gpuRelay.ts relayPublish).
+    expect((await post(rid, { 'content-type': 'application/sdp', authorization: 'Bearer t' })).statusCode).toBe(404);
+    const del = await app.inject({ method: 'DELETE', url: `/whip/_relay/${rid}`, headers: { authorization: 'Bearer t' }, remoteAddress: ip });
+    expect(del.statusCode).toBe(404);
+  });
+
+  it('`_relay` is never taken for an account name', async () => {
+    const hs = await import('../../src/lib/headlessStreams.js');
+    vi.mocked(hs.startHeadlessStream).mockClear();
+    const res = await connect('/whip/_relay/morning-show');
+    expect(res.statusCode).toBe(404);
+    expect(hs.startHeadlessStream).not.toHaveBeenCalled();
+  });
+});

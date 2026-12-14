@@ -148,6 +148,48 @@ const envSchema = z.object({
   CAPTIONS_ENABLED: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
   CAPTIONS_MAX_STREAMS: z.coerce.number().int().min(0).max(100).default(3),
   CAPTIONS_SLOT_TTL_SEC: z.coerce.number().int().min(30).max(3600).default(90),
+  // --- GPU relay for OBS streams (lib/gpuRelay.ts) ----------------------------
+  // A rented vast.ai GPU box between OBS and the ingress: it takes OBS's WHIP
+  // stream (jitter buffer, retransmissions close to the streamer), re-encodes it
+  // cleanly on the GPU and sends it on to the ingress. 'off' = no relay and no
+  // vast.ai calls at all; 'allowlist' = only GPU_RELAY_USERS; 'pro' = every Pro
+  // OBS streamer, plus GPU_RELAY_USERS. Needs VAST_API_KEY.
+  GPU_RELAY_MODE: z.enum(['off', 'allowlist', 'pro']).default('off'),
+  // Hive accounts (comma-separated, no @) that go through the relay in either
+  // mode. While the relay is on they may also stream from OBS without Pro.
+  GPU_RELAY_USERS: z.string().default('')
+    .transform((v) => new Set(v.split(',').map((s) => s.trim().replace(/^@/, '').toLowerCase()).filter(Boolean))),
+  VAST_API_KEY: z.string().default(''),
+  // The most one box may cost per hour in USD: the GPU rent plus the host's
+  // bandwidth charges for a stream at GPU_RELAY_VIDEO_KBPS.
+  GPU_RELAY_MAX_USD_HOUR: z.coerce.number().positive().default(0.3),
+  // A box with no stream is destroyed this many minutes after its last use
+  // (warm-up from the dock or studio, or the end of a stream).
+  GPU_RELAY_IDLE_MIN: z.coerce.number().int().min(1).max(240).default(10),
+  // A box with no stream is destroyed after this many hours whatever happens.
+  GPU_RELAY_MAX_HOURS: z.coerce.number().positive().max(48).default(6),
+  // A box that is not ready after this many minutes is dropped for the next
+  // offer (some hosts never start the container).
+  GPU_RELAY_BOOT_TIMEOUT_MIN: z.coerce.number().int().min(2).max(30).default(6),
+  // Countries to rent in, as the ISO codes at the end of vast's geolocation
+  // ("France, FR" = FR), comma-separated. Empty = anywhere.
+  GPU_RELAY_COUNTRIES: z.string().default('')
+    .transform((v) => v.split(',').map((s) => s.trim().toUpperCase()).filter(Boolean)),
+  // vast's location labels are not reliable (a "Poland" box answered from
+  // China and another at 180 ms from Helsinki). A box farther than this from
+  // this server (round trip, ms) is dropped for the next offer. 0 = no limit.
+  GPU_RELAY_MAX_RTT_MS: z.coerce.number().int().min(0).max(2000).default(0),
+  // Video bitrate the box re-encodes to, in kbps.
+  GPU_RELAY_VIDEO_KBPS: z.coerce.number().int().min(1000).max(20000).default(6000),
+  // This API as the box reaches it over the internet: it fetches its setup
+  // files from here, reports ready and sends the stream back to
+  // `${GPU_RELAY_PUBLIC_BASE}/whip/_relay/...`. Empty = PUBLIC_WHIP_BASE
+  // without its trailing /whip.
+  GPU_RELAY_PUBLIC_BASE: z.string().default('').refine((v) => v === '' || /^https?:\/\//.test(v), 'must be an http(s) URL or empty'),
+  // Our boxes are labelled `<GPU_RELAY_LABEL>:<node id>`. At start the server
+  // destroys every box with this label that it does not know: servers that
+  // share one vast.ai account need different labels.
+  GPU_RELAY_LABEL: z.string().regex(/^[a-z0-9-]{3,32}$/).default('hangouts-relay'),
   PORT: z.coerce.number().default(3002),
 });
 

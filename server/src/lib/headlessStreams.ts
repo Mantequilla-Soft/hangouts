@@ -14,6 +14,7 @@ import { onStreamExtra, streamExtraMs } from './liveShop.js';
 import { getTemplateById, setTemplateLastLiveAt, type TemplateDoc } from './streamTemplates.js';
 import { startStandaloneVod, stopStandaloneVod } from '../routes/recording.js';
 import { startDvrSession, stopDvrSession } from '../routes/dvr.js';
+import { relayNodeForStream, openRelayLeg, closeRelayLeg, adoptRelayLeg } from './gpuRelay.js';
 
 /**
  * Forward a headless stream's video as OBS encodes it (H.264) instead of
@@ -107,8 +108,15 @@ interface Session {
   owner: string;
   roomName: string;
   ingressId: string;
-  /** Absolute internal URL of the ingress WHIP resource (contains the LK key). */
+  /**
+   * Absolute URL of OBS's WHIP resource: the ingress's (internal, contains the
+   * LK key) or, through the GPU relay, the node's.
+   */
   resourceUrl: string | null;
+  /** Authorization for resourceUrl (the GPU node's WHIP needs one). */
+  resourceAuth: string | null;
+  /** OBS goes through a GPU relay node (lib/gpuRelay.ts). */
+  relay: { rid: string; nodeId: string } | null;
   premium: boolean;
   capMs: number;
   createdAt: number;
@@ -214,18 +222,20 @@ export function isTemplateBusy(templateId: string): boolean {
 export function getHeadlessStatus(templateId: string): {
   state: HeadlessState; room: string | null; startedAt: number | null;
   ingress: IngressSummary | null; announced: { ok: boolean; reason?: string } | null;
+  relayed: boolean;
 } | null {
   const key = byTemplate.get(templateId);
   if (!key) return null;
   const s = sessions.get(key);
   // Reserved: OBS is mid-connect, the room isn't there yet.
-  if (!s) return { state: 'connecting', room: null, startedAt: null, ingress: null, announced: null };
+  if (!s) return { state: 'connecting', room: null, startedAt: null, ingress: null, announced: null, relayed: false };
   return {
     state: s.state,
     room: s.roomName,
     startedAt: s.liveAt ?? s.createdAt,
     ingress: s.ingress,
     announced: s.announced,
+    relayed: s.relay !== null,
   };
 }
 
@@ -320,20 +330,20 @@ export async function startHeadlessStream(template: TemplateDoc, offerSdp: strin
     });
     roomName = room.name;
 
-    const linked = await connectIngress(roomName, owner, offerSdp);
+    const linked = await connectIngress(roomName, owner, offerSdp, premium);
     if (!linked.ok) {
       ingressId = linked.ingressId;
       await release();
       return linked.result;
     }
     ingressId = linked.ingressId;
-    const { resourceUrl, answer, headers, status } = linked;
+    const { resourceUrl, resourceAuth, relay, answer, headers, status } = linked;
 
     // Free streams: plus the minutes bought with points for today (lib/liveShop.ts).
     const extraMs = premium ? 0 : await streamExtraMs(owner);
     const capMs = streamCapMs(premium, extraMs);
     const session: Session = {
-      key, templateId, template, owner, roomName, ingressId, resourceUrl, premium, capMs,
+      key, templateId, template, owner, roomName, ingressId, resourceUrl, resourceAuth, relay, premium, capMs,
       createdAt: Date.now(), liveAt: null, state: 'connecting',
       publishingSince: null, notPublishingSince: null, lastMetaCheck: 0,
       ingress: summarize(linked.info), video: null, announced: null,
@@ -341,7 +351,8 @@ export async function startHeadlessStream(template: TemplateDoc, offerSdp: strin
     sessions.set(key, session);
     byTemplate.set(templateId, key);
     ensureTimer();
-    log.info('session started', { room: roomName, owner, template: templateId, premium });
+    if (relay) await noteRelayInRoom(roomName, relay);
+    log.info('session started', { room: roomName, owner, template: templateId, premium, relayed: relay !== null });
     return { ok: true, status, answer, headers, sessionToken: token };
   } catch (err) {
     log.warn(err, 'headless start failed');
@@ -351,14 +362,30 @@ export async function startHeadlessStream(template: TemplateDoc, offerSdp: strin
 }
 
 type IngressLink =
-  | { ok: true; ingressId: string; resourceUrl: string | null; answer: string; headers: Record<string, string>; status: number; info: IngressInfo }
+  | {
+    ok: true; ingressId: string; resourceUrl: string | null; resourceAuth: string | null;
+    relay: { rid: string; nodeId: string } | null;
+    answer: string; headers: Record<string, string>; status: number; info: IngressInfo;
+  }
   | { ok: false; ingressId: string | null; result: StartResult };
 
 /**
- * A WHIP ingress into `roomName` as the host, with OBS's offer handed to it.
- * On failure the ingress (if made) is left for the caller to delete.
+ * The relay's ids in the room metadata, so a restart's reconcile can give the
+ * re-adopted stream its relay leg back. No address or credential: the room
+ * metadata reaches every viewer.
  */
-async function connectIngress(roomName: string, owner: string, offerSdp: string): Promise<IngressLink> {
+async function noteRelayInRoom(roomName: string, relay: { rid: string; nodeId: string } | null): Promise<void> {
+  await mutateRoomMetadata(roomName, (m) => ({ ...m, gpuRelay: relay ?? undefined }))
+    .catch((err) => log.warn(err, `gpuRelay note failed for ${roomName}`));
+}
+
+/**
+ * A WHIP ingress into `roomName` as the host, with OBS's offer handed to it:
+ * through the owner's GPU relay node when one is ready (lib/gpuRelay.ts), else
+ * straight to the ingress. On failure the ingress (if made) is left for the
+ * caller to delete.
+ */
+async function connectIngress(roomName: string, owner: string, offerSdp: string, premium: boolean): Promise<IngressLink> {
   const passthrough = obsPassthrough();
   const info = await ingressClient.createIngress(IngressInput.WHIP_INPUT, {
     name: `headless-${roomName}`,
@@ -388,6 +415,21 @@ async function connectIngress(roomName: string, owner: string, offerSdp: string)
     audio: new IngressAudioOptions({ name: 'studio-mix', source: TrackSource.MICROPHONE }),
   });
   const ingressId = info.ingressId;
+
+  // GPU relay: the node takes OBS's offer and its ffmpeg publishes into this
+  // ingress through /whip/_relay. No ready node, or one that does not answer:
+  // OBS goes straight to the ingress, as without the relay.
+  const node = await relayNodeForStream(owner, premium).catch(() => null);
+  if (node) {
+    const r = await openRelayLeg(node, { owner, roomName, streamKey: info.streamKey, offerSdp });
+    if (r.ok) {
+      return {
+        ok: true, ingressId, resourceUrl: r.resourceUrl, resourceAuth: r.resourceAuth,
+        relay: { rid: r.rid, nodeId: node.id },
+        answer: r.answer, headers: r.headers, status: r.status, info,
+      };
+    }
+  }
 
   const base = config.INGRESS_WHIP_INTERNAL_URL.replace(/\/$/, '');
   let res: Response;
@@ -423,7 +465,7 @@ async function connectIngress(roomName: string, owner: string, offerSdp: string)
     const v = res.headers.get(h);
     if (v) headers[h] = v;
   }
-  return { ok: true, ingressId, resourceUrl, answer, headers, status: res.status === 200 ? 201 : res.status, info };
+  return { ok: true, ingressId, resourceUrl, resourceAuth: null, relay: null, answer, headers, status: res.status === 200 ? 201 : res.status, info };
 }
 
 /**
@@ -436,7 +478,7 @@ async function connectIngress(roomName: string, owner: string, offerSdp: string)
 async function resumeHeadlessStream(s: Session, offerSdp: string): Promise<StartResult> {
   s.resuming = true;
   try {
-    const linked = await connectIngress(s.roomName, s.owner, offerSdp);
+    const linked = await connectIngress(s.roomName, s.owner, offerSdp, s.premium);
     if (!linked.ok) {
       if (linked.ingressId) await ingressClient.deleteIngress(linked.ingressId).catch(() => { /* gone */ });
       return linked.result;
@@ -444,23 +486,29 @@ async function resumeHeadlessStream(s: Session, offerSdp: string): Promise<Start
     // Torn down meanwhile (grace ran out during the handshake): drop the new ingress.
     if (s.state !== 'live') {
       await ingressClient.deleteIngress(linked.ingressId).catch(() => { /* gone */ });
+      if (linked.relay) await closeRelayLeg(linked.relay.rid, { url: linked.resourceUrl, auth: linked.resourceAuth });
       return { ok: false, status: 409, error: 'already_live', message: 'This template is already streaming' };
     }
     await ingressClient.deleteIngress(s.ingressId).catch(() => { /* already gone */ });
+    // The dead connection's relay leg (if any) goes with it.
+    if (s.relay) await closeRelayLeg(s.relay.rid, { url: s.resourceUrl, auth: s.resourceAuth });
     const token = randomBytes(24).toString('base64url');
     const key = hashSessionToken(token);
     sessions.delete(s.key);
     s.key = key;
     s.ingressId = linked.ingressId;
     s.resourceUrl = linked.resourceUrl;
+    s.resourceAuth = linked.resourceAuth;
+    s.relay = linked.relay;
     s.ingress = summarize(linked.info);
     // A full grace for the new connection to start publishing.
     s.notPublishingSince = Date.now();
     sessions.set(key, s);
     byTemplate.set(s.templateId, key);
     // Restart reconcile re-adopts a room by this key.
-    await mutateRoomMetadata(s.roomName, (m) => ({ ...m, whipSession: key })).catch((err) => log.warn(err, `whipSession update failed for ${s.roomName}`));
-    log.info('session resumed', { room: s.roomName, owner: s.owner, template: s.templateId });
+    await mutateRoomMetadata(s.roomName, (m) => ({ ...m, whipSession: key, gpuRelay: s.relay ?? undefined }))
+      .catch((err) => log.warn(err, `whipSession update failed for ${s.roomName}`));
+    log.info('session resumed', { room: s.roomName, owner: s.owner, template: s.templateId, relayed: s.relay !== null });
     return { ok: true, status: linked.status, answer: linked.answer, headers: linked.headers, sessionToken: token };
   } finally {
     s.resuming = false;
@@ -481,6 +529,7 @@ export async function forwardWhipPatch(
   if (!s || s.state === 'ending' || !s.resourceUrl) return null;
   const headers: Record<string, string> = { 'Content-Type': contentType };
   if (ifMatch) headers['If-Match'] = ifMatch;
+  if (s.resourceAuth) headers.Authorization = s.resourceAuth;
   const res = await fetch(s.resourceUrl, {
     method: 'PATCH', headers, body, signal: AbortSignal.timeout(10_000),
   });
@@ -498,7 +547,11 @@ export async function endWhipSession(token: string): Promise<boolean> {
   if (!s) return false;
   // Tell the ingress first so it closes the peer connection cleanly.
   if (s.resourceUrl) {
-    await fetch(s.resourceUrl, { method: 'DELETE', signal: AbortSignal.timeout(5000) }).catch(() => { /* deleting the ingress ends it anyway */ });
+    await fetch(s.resourceUrl, {
+      method: 'DELETE',
+      headers: s.resourceAuth ? { Authorization: s.resourceAuth } : {},
+      signal: AbortSignal.timeout(5000),
+    }).catch(() => { /* deleting the ingress ends it anyway */ });
   }
   await teardown(s, 'whip_delete');
   return true;
@@ -716,6 +769,8 @@ function teardown(s: Session, reason: string): Promise<void> {
     await stopStandaloneVod(s.roomName).catch((err) => log.warn(err, 'VOD stop failed'));
     await stopDvrSession(s.roomName).catch((err) => log.warn(err, 'DVR stop failed'));
     await ingressClient.deleteIngress(s.ingressId).catch(() => { /* already gone */ });
+    // Cuts OBS off the GPU node and starts the node's idle clock.
+    if (s.relay) await closeRelayLeg(s.relay.rid, { url: s.resourceUrl, auth: s.resourceAuth }).catch(() => undefined);
     await closeStreamRoom(s.roomName).catch(() => { /* already gone */ });
     sessions.delete(s.key);
     if (byTemplate.get(s.templateId) === s.key) {
@@ -791,6 +846,12 @@ export async function reconcileHeadlessRooms(): Promise<void> {
     const { premium } = await getUserStatus(meta.host);
     const liveAt = meta.liveAt ? Date.parse(meta.liveAt) : NaN;
     const base = config.INGRESS_WHIP_INTERNAL_URL.replace(/\/$/, '');
+    // Through a GPU node: the leg comes back (so the box's ffmpeg can
+    // reconnect), but OBS's resource on the node is not known any more.
+    const gr = (meta as { gpuRelay?: { rid?: unknown; nodeId?: unknown } }).gpuRelay;
+    const relay = gr && typeof gr.rid === 'string' && typeof gr.nodeId === 'string'
+      && adoptRelayLeg({ rid: gr.rid, nodeId: gr.nodeId, owner: meta.host, roomName: r.name, streamKey: ing.streamKey })
+      ? { rid: gr.rid, nodeId: gr.nodeId } : null;
     const session: Session = {
       key: meta.whipSession,
       templateId: template._id.toHexString(),
@@ -798,8 +859,10 @@ export async function reconcileHeadlessRooms(): Promise<void> {
       owner: meta.host,
       roomName: r.name,
       ingressId: ing.ingressId,
-      // The ingress's resource URL is /w/<streamKey>/<resourceId>.
-      resourceUrl: ing.state?.resourceId ? `${base}/${encodeURIComponent(ing.streamKey)}/${ing.state.resourceId}` : null,
+      // The ingress's resource URL is /w/<streamKey>/<resourceId> (OBS's, unless relayed).
+      resourceUrl: !relay && ing.state?.resourceId ? `${base}/${encodeURIComponent(ing.streamKey)}/${ing.state.resourceId}` : null,
+      resourceAuth: null,
+      relay,
       premium,
       capMs: streamCapMs(premium, premium ? 0 : await streamExtraMs(meta.host)),
       createdAt: Date.now(),
