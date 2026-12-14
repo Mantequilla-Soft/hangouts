@@ -444,6 +444,54 @@ describe('relay legs', () => {
     expect(st.state).toBe('ready');
     expect(st.idleMinutesLeft).toBe(10);
   });
+
+  it('a box that takes OBS but never publishes is replaced after the second such stream; one that publishes is forgiven', async () => {
+    const n = await readyNode();
+    const open = async () => {
+      const r = await gr.openRelayLeg(n, { owner: 'badadib', roomName: 'r1', streamKey: 'LKKEY', offerSdp: 'v=0' });
+      if (!r.ok) throw new Error('expected ok');
+      return r;
+    };
+    // A quick Stop is not the box's fault.
+    let r = await open();
+    await gr.closeRelayLeg(r.rid);
+    expect(n.strikes).toBe(0);
+    // A minute without the box's ffmpeg publishing is.
+    const later = (ms: number) => vi.spyOn(Date, 'now').mockReturnValue(Date.now() + ms);
+    r = await open();
+    let spy = later(61_000);
+    await gr.closeRelayLeg(r.rid);
+    spy.mockRestore();
+    expect(n.strikes).toBe(1);
+    // It carries a stream: forgiven.
+    r = await open();
+    await gr.relayPublish(r.rid, tokenOf(), 'v=0', 'nvenc');
+    expect(n.strikes).toBe(0);
+    spy = later(61_000);
+    await gr.closeRelayLeg(r.rid);
+    spy.mockRestore();
+    expect(n.strikes).toBe(0);
+    // Two streams in a row it never published: replaced.
+    for (let i = 0; i < 2; i++) {
+      r = await open();
+      spy = later(61_000);
+      await gr.closeRelayLeg(r.rid);
+      spy.mockRestore();
+    }
+    expect(n.phase).toBe('destroying');
+    expect(n.error).toBe('never_published');
+  });
+
+  it('legs know their kind; the studio\'s sweep sees only its own, an adopted leg counts as published', async () => {
+    const n = await readyNode();
+    await gr.openRelayLeg(n, { owner: 'badadib', roomName: 'tpl-room', streamKey: 'K1', offerSdp: 'v=0' });
+    await gr.openRelayLeg(n, { owner: 'badadib', roomName: 'studio-room', streamKey: 'K2', offerSdp: 'v=0', kind: 'studio' });
+    expect(gr.relayLegs('studio').map((l) => l.roomName)).toEqual(['studio-room']);
+    expect(gr.relayLegs('template').map((l) => l.roomName)).toEqual(['tpl-room']);
+    expect(gr.adoptRelayLeg({ rid: 'A'.repeat(24), nodeId: n.id, owner: 'badadib', roomName: 'r9', streamKey: 'K9', kind: 'studio' })).toBe(true);
+    expect(gr.relayLegs('studio').find((l) => l.roomName === 'r9')!.publishedAt).not.toBeNull();
+    expect(gr.adoptRelayLeg({ rid: 'B'.repeat(24), nodeId: 'nope', owner: 'badadib', roomName: 'r9', streamKey: 'K9' })).toBe(false);
+  });
 });
 
 describe('status', () => {

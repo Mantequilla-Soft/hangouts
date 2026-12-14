@@ -9,6 +9,9 @@ import {
   isTemplateBusy, capCooldownRemaining, noteHeadlessRefusal,
 } from '../lib/headlessStreams.js';
 import { isRelayTestUser, relayPublish, relayUnpublish, relayPublicBase } from '../lib/gpuRelay.js';
+import {
+  studioObsPublish, studioObsPatch, studioObsStop, STUDIO_ROOM_RE, STUDIO_KEY_RE, STUDIO_SESSION_RE,
+} from '../lib/studioObsRelay.js';
 
 /**
  * WHIP endpoint for headless OBS streams.
@@ -135,6 +138,62 @@ export const whipRoutes: FastifyPluginAsync = async (fastify) => {
     if (!res) return plain(reply, 404, 'No such session');
     for (const [k, v] of Object.entries(res.headers)) reply.header(k, v);
     return reply.code(res.status).send(res.body);
+  });
+
+  // ── The studio's OBS source while the GPU relay is on for its host ─────────
+  // (lib/studioObsRelay.ts). The stream key in the path is the credential, as
+  // in the ingress's own address the studio shows otherwise.
+  fastify.post('/whip/studio/:room/:key', {
+    config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
+    bodyLimit: 64 * 1024,
+  }, async (request, reply) => {
+    reply.header('Access-Control-Expose-Headers', EXPOSE);
+    const ct = (request.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+    if (ct !== 'application/sdp') return plain(reply, 415, 'Content-Type must be application/sdp');
+    const { room, key } = request.params as { room: string; key: string };
+    if (!STUDIO_ROOM_RE.test(room) || !STUDIO_KEY_RE.test(key)) {
+      return plain(reply, 404, 'No such stream address. Copy the current one from the studio.');
+    }
+    const res = await studioObsPublish(room, key, request.body as string);
+    if (!res.ok) return plain(reply, res.status, res.message);
+    for (const [k, v] of Object.entries(res.headers)) {
+      if (k !== 'content-type') reply.header(k, v);
+    }
+    if (res.location) reply.header('Location', res.location);
+    return reply.code(res.status).type('application/sdp').send(res.answer);
+  });
+
+  fastify.patch('/whip/studio/s/:token', {
+    logLevel: 'warn',
+    config: { rateLimit: { max: 120, timeWindow: '1 minute' } },
+    bodyLimit: 64 * 1024,
+  }, async (request, reply) => {
+    reply.header('Access-Control-Expose-Headers', EXPOSE);
+    const { token } = request.params as { token: string };
+    if (!STUDIO_SESSION_RE.test(token)) return plain(reply, 404, 'No such session');
+    const ct = (request.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+    if (ct !== 'application/trickle-ice-sdpfrag' && ct !== 'application/sdp') {
+      return plain(reply, 415, 'Content-Type must be application/trickle-ice-sdpfrag');
+    }
+    const ifMatch = typeof request.headers['if-match'] === 'string' ? request.headers['if-match'] : undefined;
+    let res;
+    try {
+      res = await studioObsPatch(token, (request.body as string) ?? '', ct, ifMatch);
+    } catch {
+      return plain(reply, 502, 'The relay did not answer');
+    }
+    if (!res) return plain(reply, 404, 'No such session');
+    for (const [k, v] of Object.entries(res.headers)) reply.header(k, v);
+    return reply.code(res.status).send(res.body);
+  });
+
+  fastify.delete('/whip/studio/s/:token', {
+    logLevel: 'warn',
+    config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
+  }, async (request, reply) => {
+    const { token } = request.params as { token: string };
+    if (!STUDIO_SESSION_RE.test(token) || !(await studioObsStop(token))) return plain(reply, 404, 'No such session');
+    return reply.code(200).send();
   });
 
   // ── GPU relay: the node's ffmpeg publishes the re-encoded stream here ──────

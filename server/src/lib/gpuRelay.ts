@@ -74,7 +74,7 @@ export interface RelayNode {
   lastUsedAt: number;
   lastCheckAt: number;
   attempts: number;
-  /** Failed WHIP hand-offs in a row; two and the node is replaced. */
+  /** Streams the box failed (refused, or never published) since it last carried one; two and it is replaced. */
   strikes: number;
   /** Since when the box (after reporting ready) has not answered on its WHIP port. */
   unreachableSince: number | null;
@@ -83,16 +83,22 @@ export interface RelayNode {
   error: string | null;
 }
 
+/** Which OBS path the leg serves: a template (headless) stream or the studio's OBS source. */
+export type RelayLegKind = 'template' | 'studio';
+
 interface RelayLeg {
   rid: string;
   nodeId: string;
   owner: string;
   roomName: string;
   streamKey: string;
+  kind: RelayLegKind;
   /** The ingress WHIP resource the box's ffmpeg publishes to. */
   ingressResourceUrl: string | null;
   encoder: string | null;
   createdAt: number;
+  /** When the box's ffmpeg first published into the ingress (null: not yet). */
+  publishedAt: number | null;
 }
 
 const nodes = new Map<string, RelayNode>();
@@ -110,6 +116,8 @@ const BAD_MACHINE_MS = 24 * 60 * 60_000;
 const MAX_ATTEMPTS = 4;
 /** Offers pinged before renting (GPU_RELAY_MAX_RTT_MS set). */
 const PING_OFFERS = 8;
+/** A leg the box never published into, closed after this long, counts against the box. */
+const NEVER_PUBLISHED_MS = 60_000;
 /** A box that reported ready but whose WHIP port we can't reach this long is dropped. */
 const UNREACHABLE_MS = 60_000;
 /** An x264 fallback needs this many cores; with fewer the box must have NVENC. */
@@ -632,6 +640,16 @@ export async function nodeReady(nodeId: string, token: string, encoder: string, 
 
 // ── relay legs (one per stream connect) ──────────────────────────────────────
 
+/** A stream the box failed. Two in a row and the box is replaced. */
+function strikeNode(n: RelayNode, reason: string): void {
+  n.strikes += 1;
+  log.warn(`node ${n.id}: ${reason} (strike ${n.strikes})`);
+  if (n.strikes >= 2 && n.phase === 'ready') {
+    setPhase(n, 'destroying', reason);
+    void destroyNode(n, reason);
+  }
+}
+
 export type RelayOpen =
   | { ok: true; rid: string; status: number; answer: string; headers: Record<string, string>; resourceUrl: string | null; resourceAuth: string }
   | { ok: false };
@@ -644,13 +662,14 @@ const PASS_HEADERS = ['content-type', 'etag', 'link', 'accept-patch'];
  * caller sends OBS to the ingress directly.
  */
 export async function openRelayLeg(
-  n: RelayNode, o: { owner: string; roomName: string; streamKey: string; offerSdp: string },
+  n: RelayNode,
+  o: { owner: string; roomName: string; streamKey: string; offerSdp: string; kind?: RelayLegKind },
 ): Promise<RelayOpen> {
   if (n.phase !== 'ready' || !n.ip || !n.whipPort) return { ok: false };
   const rid = randomBytes(18).toString('base64url');
   legs.set(rid, {
-    rid, nodeId: n.id, owner: o.owner, roomName: o.roomName, streamKey: o.streamKey,
-    ingressResourceUrl: null, encoder: null, createdAt: Date.now(),
+    rid, nodeId: n.id, owner: o.owner, roomName: o.roomName, streamKey: o.streamKey, kind: o.kind ?? 'template',
+    ingressResourceUrl: null, encoder: null, createdAt: Date.now(), publishedAt: null,
   });
   const base = `http://${n.ip}:${n.whipPort}`;
   const resourceAuth = `Basic ${Buffer.from(`${n.pubUser}:${n.pubPass}`).toString('base64')}`;
@@ -671,18 +690,13 @@ export async function openRelayLeg(
       const v = res.headers.get(h);
       if (v) headers[h] = v;
     }
-    n.strikes = 0;
     n.lastUsedAt = Date.now();
     log.info('stream goes through the relay', { node: n.id, owner: o.owner, room: o.roomName });
     return { ok: true, rid, status: res.status === 200 ? 201 : res.status, answer, headers, resourceUrl, resourceAuth };
   } catch (err) {
     legs.delete(rid);
-    n.strikes += 1;
-    log.warn(`node ${n.id} refused the stream (strike ${n.strikes}), going direct`, err);
-    if (n.strikes >= 2 && n.phase === 'ready') {
-      setPhase(n, 'destroying', 'node_unreachable');
-      void destroyNode(n, 'node_unreachable');
-    }
+    log.warn(`node ${n.id} refused the stream, going direct`, err);
+    strikeNode(n, 'node_unreachable');
     return { ok: false };
   }
 }
@@ -696,7 +710,13 @@ export async function closeRelayLeg(rid: string, obsResource?: { url: string | n
   if (!leg) return;
   legs.delete(rid);
   const n = nodes.get(leg.nodeId);
-  if (n) n.lastUsedAt = Date.now();
+  if (n) {
+    n.lastUsedAt = Date.now();
+    // OBS reached the box, but its ffmpeg never published into the stream: the
+    // box is broken in a way the WHIP probe can't see. Twice and it is replaced
+    // (meanwhile streams go direct).
+    if (leg.publishedAt === null && Date.now() - leg.createdAt > NEVER_PUBLISHED_MS) strikeNode(n, 'never_published');
+  }
   if (obsResource?.url) {
     await fetch(obsResource.url, {
       method: 'DELETE',
@@ -706,11 +726,26 @@ export async function closeRelayLeg(rid: string, obsResource?: { url: string | n
   }
 }
 
-/** Restart reconcile: a re-adopted stream that went through a node keeps its leg. */
-export function adoptRelayLeg(l: { rid: string; nodeId: string; owner: string; roomName: string; streamKey: string }): boolean {
+/**
+ * Restart reconcile: a re-adopted stream that went through a node keeps its
+ * leg. Adopted only for a stream that is still publishing, so it counts as
+ * published.
+ */
+export function adoptRelayLeg(l: {
+  rid: string; nodeId: string; owner: string; roomName: string; streamKey: string; kind?: RelayLegKind;
+}): boolean {
   if (!nodes.has(l.nodeId) || legs.has(l.rid)) return false;
-  legs.set(l.rid, { ...l, ingressResourceUrl: null, encoder: null, createdAt: Date.now() });
+  const now = Date.now();
+  legs.set(l.rid, { ...l, kind: l.kind ?? 'template', ingressResourceUrl: null, encoder: null, createdAt: now, publishedAt: now });
   return true;
+}
+
+/** The open legs of one kind (the studio's sweep reads them; lib/studioObsRelay.ts). */
+export function relayLegs(kind: RelayLegKind): Array<Pick<RelayLeg, 'rid' | 'nodeId' | 'owner' | 'roomName' | 'streamKey' | 'createdAt' | 'publishedAt'>> {
+  return [...legs.values()].filter((l) => l.kind === kind).map((l) => ({
+    rid: l.rid, nodeId: l.nodeId, owner: l.owner, roomName: l.roomName, streamKey: l.streamKey,
+    createdAt: l.createdAt, publishedAt: l.publishedAt,
+  }));
 }
 
 /**
@@ -791,6 +826,9 @@ export async function relayPublish(rid: string, token: string, offerSdp: string,
     node.encoder = encoder;
   }
   node.lastUsedAt = Date.now();
+  leg.publishedAt ??= node.lastUsedAt;
+  // The box carried a stream: earlier failures are forgiven.
+  node.strikes = 0;
   const headers: Record<string, string> = {};
   for (const h of PASS_HEADERS) {
     const v = res.headers.get(h);
