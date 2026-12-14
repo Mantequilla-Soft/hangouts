@@ -112,7 +112,7 @@ export async function studioObsPublish(room: string, key: string, offerSdp: stri
 
   // OBS reconnecting: its earlier connection through the box goes first (the
   // ingress takes one publisher, and an old leg would keep the box busy).
-  await closeStudioRelay(room);
+  await closeStudioRelay(room, 'obs_reconnect');
 
   let premium = false;
   try { premium = (await getUserStatus(host)).premium; } catch { /* the relay test list still applies */ }
@@ -204,10 +204,10 @@ export async function studioObsStop(token: string): Promise<boolean> {
   return true;
 }
 
-/** The room's OBS ingress is deleted or rebuilt: its relay legs end with it. */
-export async function closeStudioRelay(room: string): Promise<void> {
+/** The room's OBS ingress is deleted or rebuilt (or OBS reconnects): its relay legs end. */
+export async function closeStudioRelay(room: string, reason = 'ingress_removed'): Promise<void> {
   for (const l of relayLegs('studio')) {
-    if (l.roomName === room) await endLeg(l.rid, 'ingress_removed');
+    if (l.roomName === room) await endLeg(l.rid, reason);
   }
 }
 

@@ -168,6 +168,16 @@ const envSchema = z.object({
   GPU_RELAY_IDLE_MIN: z.coerce.number().int().min(1).max(240).default(10),
   // A box with no stream is destroyed after this many hours whatever happens.
   GPU_RELAY_MAX_HOURS: z.coerce.number().positive().max(48).default(6),
+  // Money guards. At most this many boxes rented at once (all streamers);
+  // a streamer who would need one more goes straight to the ingress.
+  GPU_RELAY_MAX_BOXES: z.coerce.number().int().min(1).max(100).default(3),
+  // No new box once the boxes of the last 24 hours have cost this much
+  // (estimated from each box's hourly price and how long it ran, USD).
+  // Boxes already running carry on.
+  GPU_RELAY_MAX_USD_DAY: z.coerce.number().positive().default(5),
+  // Boxes one streamer may rent in 24 hours, counting the replacements of
+  // boxes that did not work out.
+  GPU_RELAY_MAX_RENTS_PER_DAY: z.coerce.number().int().min(1).max(200).default(12),
   // A box that is not ready after this many minutes is dropped for the next
   // offer (some hosts never start the container).
   GPU_RELAY_BOOT_TIMEOUT_MIN: z.coerce.number().int().min(2).max(30).default(6),

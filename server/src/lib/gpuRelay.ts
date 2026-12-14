@@ -7,6 +7,7 @@ import {
   hashStreamSecret, verifyStreamSecret, encryptStreamSecret, decryptStreamSecret,
 } from './streamSecrets.js';
 import * as vast from './vastClient.js';
+import type { Collection } from 'mongodb';
 import type { VastOffer, VastInstance } from './vastClient.js';
 
 /**
@@ -80,6 +81,8 @@ export interface RelayNode {
   unreachableSince: number | null;
   /** Round trip from this server to the box, ms (best of a few probes). */
   rttMs: number | null;
+  /** Checks in a row in which vast said the ready box was not running. */
+  lostChecks: number;
   error: string | null;
 }
 
@@ -127,6 +130,28 @@ const NODE_IMAGE = 'nvidia/cuda:12.4.1-base-ubuntu22.04';
 const NO_NVENC_GPU = /\b(A100|A800|H100|H800|H200|GH200|B100|B200|A30|MI\d+)\b/i;
 const MIN_DRIVER_MAJOR = 570;
 const COLLECTION = 'gpu-relay-nodes';
+const RENTS_COLLECTION = 'gpu-relay-rents';
+/** How often all our labelled boxes are checked against our records. */
+const STRAY_SWEEP_MS = 10 * 60_000;
+const DAY_MS = 24 * 60 * 60_000;
+
+/**
+ * Every box we rented, for the money guards (GPU_RELAY_MAX_USD_DAY,
+ * GPU_RELAY_MAX_RENTS_PER_DAY): its hourly price and when it ran. Kept in
+ * Mongo (when there is one) so a restart still knows today's spend.
+ */
+export interface RentRecord {
+  _id: number; // vast instance id
+  nodeId: string;
+  owner: string;
+  usdHour: number;
+  rentedAt: number;
+  endedAt: number | null;
+  /** Set when the box is gone: Mongo drops the record two days later (TTL). */
+  expireAt?: Date;
+}
+const rents = new Map<number, RentRecord>();
+let lastStraySweep = 0;
 
 let timer: ReturnType<typeof setInterval> | null = null;
 let ticking = false;
@@ -251,6 +276,74 @@ async function forget(n: RelayNode): Promise<void> {
   }
 }
 
+let rentCol: Collection<RentRecord> | null = null;
+async function rentCollection(): Promise<Collection<RentRecord> | null> {
+  if (rentCol) return rentCol;
+  const db = await getLiveDb();
+  if (!db) return null;
+  const c = db.collection<RentRecord>(RENTS_COLLECTION);
+  // Only the last day counts; a finished rent goes two days after it ended.
+  await c.createIndex({ expireAt: 1 }, { expireAfterSeconds: 0 }).catch(() => undefined);
+  rentCol = c;
+  return c;
+}
+
+async function recordRent(r: RentRecord): Promise<void> {
+  rents.set(r._id, r);
+  try {
+    await (await rentCollection())?.replaceOne({ _id: r._id }, r, { upsert: true });
+  } catch (err) {
+    log.warn(`saving rent ${r._id} failed`, err);
+  }
+}
+
+/** The box is gone: its cost stops counting. What it cost, roughly (USD). */
+async function endRent(instanceId: number, now = Date.now()): Promise<number | null> {
+  const r = rents.get(instanceId);
+  if (!r) return null;
+  if (r.endedAt === null) {
+    r.endedAt = now;
+    try {
+      await (await rentCollection())?.updateOne({ _id: instanceId }, { $set: { endedAt: now, expireAt: new Date(now + 2 * DAY_MS) } });
+    } catch (err) {
+      log.warn(`saving the end of rent ${instanceId} failed`, err);
+    }
+  }
+  return Math.round(rentCostUsd(r, 0, r.endedAt ?? now) * 1000) / 1000;
+}
+
+/** What a box cost between `from` and `to` (a box still running counts up to `to`). */
+export function rentCostUsd(r: Pick<RentRecord, 'usdHour' | 'rentedAt' | 'endedAt'>, from: number, to: number): number {
+  const start = Math.max(r.rentedAt, from);
+  const end = Math.min(r.endedAt ?? to, to);
+  return end > start ? (r.usdHour * (end - start)) / 3_600_000 : 0;
+}
+
+/** Estimated spend on boxes in the last 24 hours, USD. */
+export function spentLastDayUsd(now = Date.now()): number {
+  let usd = 0;
+  for (const r of rents.values()) usd += rentCostUsd(r, now - DAY_MS, now);
+  return usd;
+}
+
+/**
+ * Why no box may be rented for `owner` now (a money guard), or null. Boxes
+ * being rented count as rented: two streamers starting at once must not both
+ * get the last place.
+ */
+export function rentBlockedBy(owner: string, self?: RelayNode, now = Date.now()): 'busy' | 'budget' | 'daily_limit' | null {
+  let boxes = 0;
+  for (const x of nodes.values()) {
+    if (x !== self && (x.instanceId !== null || x.phase === 'renting')) boxes++;
+  }
+  if (boxes >= config.GPU_RELAY_MAX_BOXES) return 'busy';
+  if (spentLastDayUsd(now) >= config.GPU_RELAY_MAX_USD_DAY) return 'budget';
+  let mine = 0;
+  for (const r of rents.values()) if (r.owner === owner && r.rentedAt > now - DAY_MS) mine++;
+  if (mine >= config.GPU_RELAY_MAX_RENTS_PER_DAY) return 'daily_limit';
+  return null;
+}
+
 function setPhase(n: RelayNode, phase: NodePhase, error: string | null = n.error): void {
   n.phase = phase;
   n.phaseAt = Date.now();
@@ -285,7 +378,7 @@ function newNode(owner: string): RelayNode {
     encoder: null,
     calledBack: false,
     createdAt: now, phaseAt: now, rentedAt: null, lastUsedAt: now, lastCheckAt: 0,
-    attempts: 0, strikes: 0, unreachableSince: null, rttMs: null, error: null,
+    attempts: 0, strikes: 0, unreachableSince: null, rttMs: null, lostChecks: 0, error: null,
   };
 }
 
@@ -380,6 +473,11 @@ async function nearOffers(offers: VastOffer[]): Promise<VastOffer[]> {
 async function rent(n: RelayNode): Promise<void> {
   n.attempts += 1;
   setPhase(n, 'renting');
+  const blocked = rentBlockedBy(n.owner, n);
+  if (blocked) {
+    log.warn(`no box for ${n.owner}: ${blocked}`, { spentLastDayUsd: Math.round(spentLastDayUsd() * 100) / 100 });
+    return failNode(n, blocked);
+  }
   let offers: VastOffer[];
   try {
     offers = await nearOffers(rankOffers(await vast.searchOffers(offerQuery())));
@@ -406,8 +504,9 @@ async function rent(n: RelayNode): Promise<void> {
       n.cpuCores = o.cpu_cores_effective ?? 0;
       n.rentedAt = Date.now();
       n.ip = null; n.whipPort = null; n.udpPort = null; n.calledBack = false; n.encoder = null;
-      n.unreachableSince = null; n.rttMs = null;
+      n.unreachableSince = null; n.rttMs = null; n.lostChecks = 0;
       setPhase(n, 'booting', null);
+      await recordRent({ _id: id, nodeId: n.id, owner: n.owner, usdHour: n.usdHour, rentedAt: n.rentedAt, endedAt: null });
       log.info('rented', { node: n.id, owner: n.owner, instance: id, gpu: n.gpu, location: n.location, usdHour: n.usdHour });
       await persist(n);
       return;
@@ -438,6 +537,7 @@ async function retryNode(n: RelayNode, error: string): Promise<void> {
     try {
       await vast.destroyInstance(id);
       n.instanceId = null;
+      await endRent(id);
     } catch (err) {
       log.warn(`destroy of instance ${id} failed`, err);
       return failNode(n, error);
@@ -449,10 +549,12 @@ async function retryNode(n: RelayNode, error: string): Promise<void> {
 
 async function destroyNode(n: RelayNode, reason: string): Promise<void> {
   if (n.instanceId === null) return;
+  const id = n.instanceId;
   try {
-    await vast.destroyInstance(n.instanceId);
-    log.info('destroyed', { node: n.id, owner: n.owner, instance: n.instanceId, reason });
+    await vast.destroyInstance(id);
     n.instanceId = null;
+    const costUsd = await endRent(id);
+    log.info('destroyed', { node: n.id, owner: n.owner, instance: id, reason, costUsd });
   } catch (err) {
     // Stays in 'destroying'; the next tick tries again.
     log.warn(`destroy of instance ${n.instanceId} failed`, err);
@@ -549,9 +651,29 @@ async function checkNode(n: RelayNode, now: number): Promise<void> {
         n.lastCheckAt = now;
         let inst: VastInstance | null;
         try { inst = await vast.showInstance(n.instanceId); } catch { return; }
-        if (!inst || inst.actual_status === 'exited') {
-          n.instanceId = inst ? n.instanceId : null;
+        if (!inst) {
+          await endRent(n.instanceId);
+          n.instanceId = null;
           return failNode(n, 'box_lost');
+        }
+        // Stopped by its host, or gone offline: we may still pay for it.
+        if (inst.actual_status !== 'running') {
+          n.lostChecks += 1;
+          if (inst.actual_status === 'exited' || n.lostChecks >= 2) return failNode(n, 'box_lost');
+          return;
+        }
+        n.lostChecks = 0;
+        // An idle box that stopped answering is no use to the next stream
+        // (one carrying a stream is left alone: OBS's reconnect sorts it out).
+        if (!inUse) {
+          const rtt = await probe(n);
+          if (rtt === null) {
+            n.unreachableSince ??= now;
+            if (now - n.unreachableSince > UNREACHABLE_MS) return failNode(n, 'box_lost');
+          } else {
+            n.unreachableSince = null;
+            n.rttMs = rtt;
+          }
         }
       }
       return;
@@ -562,7 +684,9 @@ async function checkNode(n: RelayNode, now: number): Promise<void> {
       return;
     case 'failed':
       if (n.instanceId !== null) await destroyNode(n, 'failed');
-      if (now - n.phaseAt > FAILED_KEEP_MS) await forget(n);
+      // Never forget a node whose box is still there: we would pay for it
+      // until the next stray sweep.
+      if (n.instanceId === null && now - n.phaseAt > FAILED_KEEP_MS) await forget(n);
       return;
   }
 }
@@ -577,8 +701,47 @@ async function tick(): Promise<void> {
       busy.add(n.id);
       try { await checkNode(n, now); } catch (err) { log.warn(`check of node ${n.id} failed`, err); } finally { busy.delete(n.id); }
     }
+    if (now - lastStraySweep >= STRAY_SWEEP_MS) await sweepStrays(now);
+    for (const [id, r] of rents) if (r.endedAt !== null && r.endedAt < now - DAY_MS) rents.delete(id);
   } finally {
     ticking = false;
+  }
+}
+
+/**
+ * Every box with our label that is not the current box of one of our nodes is
+ * destroyed: a record lost to a crash, a rent whose answer never reached us,
+ * a destroy that did not take. At start and every STRAY_SWEEP_MS. Rents of
+ * boxes vast no longer lists stop counting.
+ */
+async function sweepStrays(now = Date.now()): Promise<void> {
+  lastStraySweep = now;
+  let list: VastInstance[];
+  try {
+    list = await vast.listInstances();
+  } catch (err) {
+    log.warn('stray sweep failed', err);
+    return;
+  }
+  const listed = new Set<number>();
+  for (const inst of list) {
+    const nodeId = nodeIdFromLabel(inst.label);
+    if (!nodeId) continue;
+    listed.add(inst.id);
+    const n = nodes.get(nodeId);
+    // A node renting right now may be about to learn this id.
+    if (n && (n.instanceId === inst.id || n.phase === 'renting')) continue;
+    log.info('destroying a box we have no record of', { instance: inst.id, label: inst.label });
+    try {
+      await vast.destroyInstance(inst.id);
+      await endRent(inst.id);
+    } catch (err) {
+      log.warn(`destroy of stray ${inst.id} failed`, err);
+    }
+  }
+  // Not listed (gone), and not rented just now (the list may predate it).
+  for (const r of [...rents.values()]) {
+    if (r.endedAt === null && !listed.has(r._id) && r.rentedAt < now - 5 * 60_000) await endRent(r._id, now);
   }
 }
 
@@ -929,7 +1092,7 @@ export async function startGpuRelay(): Promise<void> {
       const { _id, pubPassEnc: _enc, ...rest } = d;
       const n: RelayNode = {
         ...rest, unreachableSince: rest.unreachableSince ?? null, rttMs: rest.rttMs ?? null,
-        id: _id, pubPass, token: null, lastCheckAt: 0,
+        lostChecks: rest.lostChecks ?? 0, id: _id, pubPass, token: null, lastCheckAt: 0,
       };
       // Caught mid-rent: the box may or may not exist; if it does, the stray
       // sweep below destroys it. A box we can no longer talk to is replaced.
@@ -946,26 +1109,27 @@ export async function startGpuRelay(): Promise<void> {
     log.warn('loading node records failed', err);
   }
   try {
-    for (const inst of await vast.listInstances()) {
-      const id = nodeIdFromLabel(inst.label);
-      if (!id) continue;
-      const known = [...nodes.values()].some((n) => n.instanceId === inst.id);
-      if (!known) {
-        log.info('destroying a box we have no record of', { instance: inst.id, label: inst.label });
-        await vast.destroyInstance(inst.id).catch((err) => log.warn(`destroy of stray ${inst.id} failed`, err));
-      }
+    const since = Date.now() - DAY_MS;
+    const col = await rentCollection();
+    for (const r of (await col?.find({ $or: [{ endedAt: null }, { endedAt: { $gt: since } }] }).toArray()) ?? []) {
+      rents.set(r._id, r);
     }
   } catch (err) {
-    log.warn('stray sweep failed', err);
+    log.warn('loading rent records failed', err);
   }
+  await sweepStrays();
   ensureTimer();
-  log.info('started', { mode: config.GPU_RELAY_MODE, nodes: nodes.size, publicBase: relayPublicBase() });
+  log.info('started', {
+    mode: config.GPU_RELAY_MODE, nodes: nodes.size, publicBase: relayPublicBase(),
+    spentLastDayUsd: Math.round(spentLastDayUsd() * 100) / 100,
+  });
 }
 
 // ── test hooks ───────────────────────────────────────────────────────────────
 
 export function _resetGpuRelayForTests(): void {
-  nodes.clear(); byOwner.clear(); legs.clear(); badMachines.clear(); busy.clear();
+  nodes.clear(); byOwner.clear(); legs.clear(); badMachines.clear(); busy.clear(); rents.clear();
+  lastStraySweep = 0;
   pingImpl = systemPing;
   if (timer) { clearInterval(timer); timer = null; }
   ticking = false;

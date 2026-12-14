@@ -596,9 +596,19 @@ talks WHIP to `${PUBLIC_WHIP_BASE}/<owner>/<slug>`.
   is tried (4 tries; a failed machine is skipped for 24 hours). Hosts' country
   labels are often wrong, so offers are pinged before renting when
   `GPU_RELAY_MAX_RTT_MS` is set.
-- A box nobody streams through is destroyed after `GPU_RELAY_IDLE_MIN`, any box
-  after `GPU_RELAY_MAX_HOURS`. Boxes carry the label `<GPU_RELAY_LABEL>:<node id>`;
-  at start the server destroys labelled boxes it has no record of.
+- A box nobody streams through is destroyed after `GPU_RELAY_IDLE_MIN`, and
+  after `GPU_RELAY_MAX_HOURS` in any case; a box carrying a stream is never cut
+  off. A ready box that its host stops, or that stops answering while idle, is
+  destroyed. Boxes carry the label `<GPU_RELAY_LABEL>:<node id>`; at start and
+  every 10 minutes the server destroys labelled boxes it has no record of, and it
+  never drops the record of a box vast has not yet destroyed.
+- Money guards: at most `GPU_RELAY_MAX_BOXES` boxes at once, no new box once the
+  boxes of the last 24 hours cost `GPU_RELAY_MAX_USD_DAY` (estimated from each
+  box's hourly price and run time, kept in `gpu-relay-rents`), and at most
+  `GPU_RELAY_MAX_RENTS_PER_DAY` boxes per streamer a day, replacements included.
+  A streamer who hits one goes straight to the ingress (status `failed`, error
+  `busy`, `budget` or `daily_limit`). Each destroyed box is logged with its
+  estimated cost.
 - The box fetches its setup from this API (`/gpu-relay/node/*`, pinned and
   checksummed downloads) and reports ready with a token only it has. Its ffmpeg
   publishes back through `/whip/_relay/<rid>`; the LiveKit stream key never leaves
@@ -703,7 +713,10 @@ value). Required ones have no default.
 | `GPU_RELAY_USERS` | empty | Comma list of accounts that get the relay. In `allowlist` mode they may also use OBS without Pro (for testing). |
 | `VAST_API_KEY` | empty | vast.ai API key. Server-only secret. |
 | `GPU_RELAY_MAX_USD_HOUR` | `0.3` | Most a box may cost per hour, bandwidth for the stream included. |
-| `GPU_RELAY_IDLE_MIN`, `GPU_RELAY_MAX_HOURS` | `10`, `6` | Destroy a box nobody streams through; destroy any box after this. |
+| `GPU_RELAY_IDLE_MIN`, `GPU_RELAY_MAX_HOURS` | `10`, `6` | Destroy a box nobody streams through after this many minutes; and after this many hours in any case (never during a stream). |
+| `GPU_RELAY_MAX_BOXES` | `3` | Boxes rented at once, all streamers together. |
+| `GPU_RELAY_MAX_USD_DAY` | `5` | No new box once the last 24 hours of boxes cost this much (estimate, USD). |
+| `GPU_RELAY_MAX_RENTS_PER_DAY` | `12` | Boxes one streamer may rent in 24 hours, replacements included. |
 | `GPU_RELAY_BOOT_TIMEOUT_MIN` | `6` | A box not ready by then is dropped and another machine tried. |
 | `GPU_RELAY_COUNTRIES` | empty | Comma list of ISO country codes for offers; empty = anywhere. |
 | `GPU_RELAY_MAX_RTT_MS` | `0` | Round trip from the API to a box; offers and booted boxes farther away are skipped. `0` = no limit. |
@@ -742,6 +755,7 @@ All in the database named by `MONGODB_URI`. The server creates its indexes on fi
 | `points-live-waiting` | Points boosts and stakes whose burn waits for Magi, so their room effect still plays after a restart. | 1 day |
 | `raid-settings` | "Accept raids" opt-out per host. | none |
 | `gpu-relay-nodes` | GPU relay boxes (owner, phase, instance, address, encoder; the box's password encrypted, its token only as a hash). Removed when the box is destroyed. | none |
+| `gpu-relay-rents` | One row per rented box (instance, node, owner, price per hour, start, end), for the relay's money guards. | two days after the box ended |
 | `stream-highlights` | Highlight moments per room. | 30 days |
 | `stream-clips` | Kept clips (file on disk). | `CLIP_KEEP_HOURS` |
 | `hangouts-events` | Scheduled events. | none |

@@ -34,6 +34,7 @@ vi.mock('../../src/lib/users.js', () => ({
 }));
 
 import * as gr from '../../src/lib/gpuRelay.js';
+import * as vast from '../../src/lib/vastClient.js';
 import { config } from '../../src/config.js';
 
 const saved = { ...config };
@@ -83,7 +84,7 @@ beforeEach(() => {
     GPU_RELAY_MAX_USD_HOUR: 0.3, GPU_RELAY_COUNTRIES: [], GPU_RELAY_VIDEO_KBPS: 6000,
     GPU_RELAY_IDLE_MIN: 10, GPU_RELAY_BOOT_TIMEOUT_MIN: 6, GPU_RELAY_MAX_HOURS: 6,
     GPU_RELAY_PUBLIC_BASE: '', PUBLIC_WHIP_BASE: 'https://live.example/whip', GPU_RELAY_LABEL: 'hangouts-relay',
-    GPU_RELAY_MAX_RTT_MS: 0,
+    GPU_RELAY_MAX_RTT_MS: 0, GPU_RELAY_MAX_BOXES: 3, GPU_RELAY_MAX_USD_DAY: 5, GPU_RELAY_MAX_RENTS_PER_DAY: 12,
   });
   fake.offers = [offer()];
   fake.instances.clear(); fake.created.length = 0; fake.destroyed.length = 0; fake.searchFails = false;
@@ -512,6 +513,157 @@ describe('status', () => {
     Object.assign(config, { GPU_RELAY_MODE: 'pro' });
     expect(await gr.getRelayStatus('carol')).toMatchObject({ eligible: true, state: 'idle' });
     expect(await gr.getRelayStatus('dave')).toMatchObject({ eligible: false });
+  });
+});
+
+describe('money guards', () => {
+  const PROBE = 'http://192.0.2.37:38921/';
+
+  it('at most GPU_RELAY_MAX_BOXES boxes at once: the next streamer goes direct, nothing is rented for them', async () => {
+    Object.assign(config, { GPU_RELAY_MAX_BOXES: 1, GPU_RELAY_USERS: new Set(['badadib', 'alice']) });
+    gr.ensureNode('badadib');
+    await gr._settleForTests();
+    const alice = gr.ensureNode('alice')!;
+    await gr._settleForTests();
+    expect(fake.created).toHaveLength(1);
+    expect(alice.phase).toBe('failed');
+    expect(alice.error).toBe('busy');
+    expect((await gr.getRelayStatus('alice')).state).toBe('failed');
+  });
+
+  it('two streamers starting at the same moment do not both get the last place', async () => {
+    Object.assign(config, { GPU_RELAY_MAX_BOXES: 1, GPU_RELAY_USERS: new Set(['badadib', 'alice']) });
+    gr.ensureNode('badadib');
+    gr.ensureNode('alice');
+    await gr._settleForTests();
+    expect(fake.created).toHaveLength(1);
+  });
+
+  it('no new box once the last 24 hours cost GPU_RELAY_MAX_USD_DAY; a box carrying a stream carries on', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    Object.assign(config, { GPU_RELAY_MAX_USD_DAY: 0.05, GPU_RELAY_USERS: new Set(['badadib', 'alice']) });
+    const n = await readyNode();
+    await gr.openRelayLeg(n, { owner: 'badadib', roomName: 'r1', streamKey: 'LKKEY', offerSdp: 'v=0' });
+    vi.setSystemTime(Date.now() + 50 * 60_000);
+    await gr._tickForTests();
+    expect(gr.spentLastDayUsd()).toBeCloseTo(0.07 * 50 / 60, 2);
+    const alice = gr.ensureNode('alice')!;
+    await gr._settleForTests();
+    expect(alice.error).toBe('budget');
+    expect(fake.created).toHaveLength(1);
+    expect(n.phase).toBe('ready');
+  });
+
+  it('one streamer gets at most GPU_RELAY_MAX_RENTS_PER_DAY boxes a day, replacements included; the next day again', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    Object.assign(config, { GPU_RELAY_MAX_RENTS_PER_DAY: 2 });
+    fake.offers = [1, 2, 3].map((id) => offer({ id, machine_id: id * 11 }));
+    const n = gr.ensureNode('badadib')!;
+    await gr._settleForTests();
+    for (let i = 0; i < 2; i++) {
+      vi.setSystemTime(Date.now() + 7 * 60_000); // boot timeout: replaced
+      await gr._tickForTests();
+    }
+    expect(fake.created).toHaveLength(2);
+    expect(n.phase).toBe('failed');
+    expect(n.error).toBe('daily_limit');
+    expect(fake.instances.size).toBe(0);
+    vi.setSystemTime(Date.now() + 24 * 60 * 60_000);
+    gr.ensureNode('badadib');
+    await gr._settleForTests();
+    expect(fake.created).toHaveLength(3);
+  });
+
+  it('a destroyed box stops counting: its cost is what it ran', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    await readyNode();
+    vi.setSystemTime(Date.now() + 11 * 60_000); // idle: destroyed
+    await gr._tickForTests();
+    expect(fake.destroyed).toHaveLength(1);
+    const spent = gr.spentLastDayUsd();
+    expect(spent).toBeCloseTo(0.07 * 11 / 60, 3);
+    vi.setSystemTime(Date.now() + 60 * 60_000);
+    expect(gr.spentLastDayUsd()).toBeCloseTo(spent, 6);
+    vi.setSystemTime(Date.now() + 24 * 60 * 60_000);
+    expect(gr.spentLastDayUsd()).toBe(0);
+  });
+
+  it('a failed box that vast will not destroy is kept and retried, never forgotten while it exists', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const n = await readyNode();
+    const id = n.instanceId!;
+    fake.instances.get(id)!.actual_status = 'exited';
+    vi.mocked(vast.destroyInstance).mockRejectedValue(new Error('vast down'));
+    vi.setSystemTime(Date.now() + 61_000);
+    await gr._tickForTests();
+    expect(n.phase).toBe('failed');
+    expect(n.instanceId).toBe(id);
+    for (let i = 0; i < 3; i++) {
+      vi.setSystemTime(Date.now() + 2 * 60_000);
+      await gr._tickForTests();
+    }
+    expect(gr._nodesForTests()).toContain(n);
+    vi.mocked(vast.destroyInstance).mockImplementation(async (x: number) => { fake.destroyed.push(x); fake.instances.delete(x); return true; });
+    await gr._tickForTests();
+    expect(fake.destroyed).toEqual([id]);
+    vi.setSystemTime(Date.now() + 4 * 60_000);
+    await gr._tickForTests();
+    expect(gr._nodesForTests()).not.toContain(n);
+  });
+
+  it('the stray sweep also runs while up: a labelled box nobody owns goes, every 10 minutes', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const n = await readyNode();
+    await gr.openRelayLeg(n, { owner: 'badadib', roomName: 'r1', streamKey: 'LKKEY', offerSdp: 'v=0' });
+    fake.instances.set(99, { id: 99, label: 'hangouts-relay:ghost1', actual_status: 'running' });
+    fake.instances.set(98, { id: 98, label: 'motiongraphics-render', actual_status: 'running' });
+    vi.setSystemTime(Date.now() + 60_000);
+    await gr._tickForTests();
+    expect(fake.destroyed).toEqual([]);
+    vi.setSystemTime(Date.now() + 10 * 60_000);
+    await gr._tickForTests();
+    expect(fake.destroyed).toEqual([99]);
+    expect(n.phase).toBe('ready');
+  });
+
+  it('a ready box its host stopped is replaced after two checks', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const n = await readyNode();
+    const id = n.instanceId!;
+    fake.instances.get(id)!.actual_status = 'offline';
+    vi.setSystemTime(Date.now() + 61_000);
+    await gr._tickForTests();
+    expect(n.phase).toBe('ready');
+    vi.setSystemTime(Date.now() + 61_000);
+    await gr._tickForTests();
+    expect(n.phase).toBe('failed');
+    expect(n.error).toBe('box_lost');
+    expect(fake.destroyed).toEqual([id]);
+  });
+
+  it('an idle ready box that stops answering is replaced; one carrying a stream is left alone', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const base = fetchMock.getMockImplementation()!;
+    const n = await readyNode();
+    // From now on the box's WHIP port does not answer.
+    fetchMock.mockImplementation(async (url: string, init?: { method?: string }) => {
+      if (String(url) === PROBE) throw new TypeError('fetch failed');
+      return base(url, init);
+    });
+    const leg = await gr.openRelayLeg(n, { owner: 'badadib', roomName: 'r1', streamKey: 'LKKEY', offerSdp: 'v=0' });
+    for (let i = 0; i < 3; i++) {
+      vi.setSystemTime(Date.now() + 61_000);
+      await gr._tickForTests();
+    }
+    expect(n.phase).toBe('ready');
+    await gr.closeRelayLeg((leg as { rid: string }).rid);
+    vi.setSystemTime(Date.now() + 61_000);
+    await gr._tickForTests();
+    expect(n.phase).toBe('ready');
+    vi.setSystemTime(Date.now() + 61_000);
+    await gr._tickForTests();
+    expect(n.phase).toBe('failed');
+    expect(n.error).toBe('box_lost');
   });
 });
 
