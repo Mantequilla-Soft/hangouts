@@ -535,8 +535,13 @@ async function checkSession(s: Session): Promise<void> {
   let info: IngressInfo | undefined;
   try {
     info = (await ingressClient.listIngress({ ingressId: s.ingressId }))[0];
-  } catch {
-    return; // LiveKit unreachable this tick — don't count it against the stream
+  } catch (err) {
+    // LiveKit answers for a removed ingress (a WHIP ingress goes once its
+    // publisher drops without a DELETE) with an error, not an empty list:
+    // that is "gone", which the grace below handles. Anything else means
+    // LiveKit is unreachable this tick: don't count it against the stream.
+    if (!/does not exist|not found/i.test((err as Error)?.message ?? '')) return;
+    info = undefined;
   }
   const status = info?.state?.status;
   s.ingress = info ? summarize(info, s.video) : null;

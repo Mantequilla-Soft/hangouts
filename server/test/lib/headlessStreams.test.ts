@@ -43,6 +43,8 @@ vi.mock('livekit-server-sdk', async (orig) => {
       return info;
     }
     async listIngress(o: { ingressId?: string; roomName?: string }) {
+      // Like LiveKit: asking for one id that is gone is an error, not [].
+      if (o?.ingressId && !lk.ingresses.has(o.ingressId)) throw new Error('ingress does not exist');
       return [...lk.ingresses.values()].filter((i) => (!o?.ingressId || i.ingressId === o.ingressId) && (!o?.roomName || i.roomName === o.roomName));
     }
     async deleteIngress(id: string) { lk.ingresses.delete(id); }
@@ -325,6 +327,31 @@ describe('session lifecycle', () => {
     const rec = await import('../../src/routes/recording.js');
     expect(rec.stopStandaloneVod).toHaveBeenCalledWith(room);
     expect((await store.getTemplateById(t._id.toHexString()))!.lastLiveAt).toBeInstanceOf(Date);
+  });
+
+  it('ends a live stream whose ingress LiveKit removed (OBS vanished without a DELETE)', async () => {
+    const { room, ingressId } = await started();
+    setIngress(ingressId, IngressState_Status.ENDPOINT_PUBLISHING);
+    publishHost(room);
+    await vi.advanceTimersByTimeAsync(2600);
+    // LiveKit drops a one-shot WHIP ingress once its session ends.
+    lk.ingresses.delete(ingressId);
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(lk.rooms.size).toBe(1);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(lk.rooms.size).toBe(0);
+  });
+
+  it('a LiveKit outage does not count against a live stream', async () => {
+    const { room, ingressId } = await started();
+    setIngress(ingressId, IngressState_Status.ENDPOINT_PUBLISHING);
+    publishHost(room);
+    await vi.advanceTimersByTimeAsync(2600);
+    const { IngressClient } = await import('livekit-server-sdk');
+    const spy = vi.spyOn(IngressClient.prototype, 'listIngress').mockRejectedValue(new Error('connect ECONNREFUSED'));
+    await vi.advanceTimersByTimeAsync(120_000);
+    spy.mockRestore();
+    expect(lk.rooms.size).toBe(1);
   });
 
   it('OBS reconnecting during the grace resumes the SAME room: no new room, no second go-live', async () => {
