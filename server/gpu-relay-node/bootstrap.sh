@@ -1,6 +1,7 @@
 #!/bin/bash
 # 3Speak GPU relay node: setup. vast's onstart (lib/gpuRelay.ts ONSTART)
-# fetches this from the API and runs it at every container start.
+# fetches this from the API and runs it at every container start, after it
+# started watchdog.sh (the box destroys itself once the API lets it go).
 #
 # Installs MediaMTX and ffmpeg (pinned versions, sha256-checked), builds the
 # NVENC fix for multi-GPU hosts (nvenc_onegpu.c), tests the GPU encoder,

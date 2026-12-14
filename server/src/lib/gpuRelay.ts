@@ -105,6 +105,8 @@ interface RelayLeg {
 }
 
 const nodes = new Map<string, RelayNode>();
+/** The node records are loaded (startGpuRelay): a node not in `nodes` is not ours. */
+let nodesLoaded = false;
 const byOwner = new Map<string, string>();
 const legs = new Map<string, RelayLeg>();
 /** vast machine ids that failed us recently → until when to skip them. */
@@ -385,18 +387,32 @@ function newNode(owner: string): RelayNode {
 // ── the box's setup ──────────────────────────────────────────────────────────
 
 /**
- * vast's onstart script: install the basics, fetch our setup script from this
- * API (retrying: the API may not be reachable yet) and run it. Everything it
- * needs comes in the container env (instanceEnv).
+ * vast's onstart script: install the basics, fetch the watchdog and our setup
+ * script from this API (retrying: the API may not be reachable yet), start the
+ * watchdog (gpu-relay-node/watchdog.sh: the box destroys itself once this API
+ * stops wanting it or stops answering) and run the setup. A box that cannot
+ * get them within 15 minutes destroys itself with vast's instance key.
+ * Everything it needs comes in the container env (instanceEnv).
  */
 export const ONSTART = [
   '#!/bin/bash',
-  '# 3Speak GPU relay node: fetch and run the setup script from the API.',
+  '# 3Speak GPU relay node: fetch the watchdog and the setup from the API, run them.',
   'exec >>/root/relay-boot.log 2>&1',
   'echo "== boot $(date -u)"',
   'export DEBIAN_FRONTEND=noninteractive',
-  'for i in 1 2 3; do apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates xz-utils gcc libc6-dev >/dev/null && break; sleep 5; done',
-  'for i in $(seq 1 120); do curl -fsS --max-time 20 "$RELAY_PUBLIC_BASE/gpu-relay/node/bootstrap.sh" -o /root/relay-bootstrap.sh && break; sleep 5; done',
+  'for i in $(seq 1 8); do apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates xz-utils gcc libc6-dev >/dev/null && break; sleep 15; done',
+  'mkdir -p /opt/relay',
+  'end=$((SECONDS + ${RELAY_BOOT_FETCH_SEC:-900}))',
+  'until curl -fsS --max-time 20 "$RELAY_PUBLIC_BASE/gpu-relay/node/watchdog.sh" -o /opt/relay/watchdog.sh && curl -fsS --max-time 20 "$RELAY_PUBLIC_BASE/gpu-relay/node/bootstrap.sh" -o /root/relay-bootstrap.sh; do',
+  '  if [ $SECONDS -ge $end ]; then',
+  '    echo "no setup from the API: this box destroys itself"',
+  '    I=$(printf %s "${CONTAINER_ID:-}" | tr -cd 0-9)',
+  '    for i in $(seq 1 30); do curl -s --max-time 30 -X DELETE -H "Authorization: Bearer ${CONTAINER_API_KEY:-$(cat /root/.vast_api_key 2>/dev/null)}" "${RELAY_VAST_API:-https://console.vast.ai/api/v0}/instances/$I/" | grep -Eq \'"success" *: *true\' && exit 0; sleep 60; done',
+  '    exit 1',
+  '  fi',
+  '  sleep 10',
+  'done',
+  'nohup setsid bash /opt/relay/watchdog.sh >>/root/relay-watchdog.log 2>&1 </dev/null &',
   'exec bash /root/relay-bootstrap.sh',
   '',
 ].join('\n');
@@ -801,6 +817,31 @@ export async function nodeReady(nodeId: string, token: string, encoder: string, 
   return 'ok';
 }
 
+export type HeartbeatReply =
+  | { keep: true; instance: number | null }
+  | { keep: false; reason: 'relay_off' | 'unknown_node' | 'denied' | 'other_box' | 'ending' };
+
+/**
+ * POST /gpu-relay/node/heartbeat from the box's watchdog
+ * (gpu-relay-node/watchdog.sh), every minute. On keep:false the box destroys
+ * itself at once; with no keep:true for a while it does so too. `instance`
+ * is the box's own vast id: a node keeps its id and token across retries, so
+ * an earlier box of it is told to go. null: we cannot say yet (the records
+ * are still loading), the box asks again.
+ */
+export function nodeHeartbeat(nodeId: string, token: string, instance: number | null): HeartbeatReply | null {
+  if (!relayEnabled()) return { keep: false, reason: 'relay_off' };
+  const n = nodes.get(nodeId);
+  // The stray sweep destroys a labelled box we have no record of, too.
+  if (!n) return nodesLoaded ? { keep: false, reason: 'unknown_node' } : null;
+  if (!verifyStreamSecret(token, n.tokenHash)) return { keep: false, reason: 'denied' };
+  let reply: HeartbeatReply = { keep: true, instance: n.instanceId };
+  if (instance !== null && n.instanceId !== null && instance !== n.instanceId) reply = { keep: false, reason: 'other_box' };
+  else if (n.phase === 'failed' || n.phase === 'destroying') reply = { keep: false, reason: 'ending' };
+  if (!reply.keep) log.info('told a box to go', { node: n.id, instance, reason: reply.reason });
+  return reply;
+}
+
 // ── relay legs (one per stream connect) ──────────────────────────────────────
 
 /** A stream the box failed. Two in a row and the box is replaced. */
@@ -1108,6 +1149,7 @@ export async function startGpuRelay(): Promise<void> {
   } catch (err) {
     log.warn('loading node records failed', err);
   }
+  nodesLoaded = true;
   try {
     const since = Date.now() - DAY_MS;
     const col = await rentCollection();
@@ -1130,6 +1172,7 @@ export async function startGpuRelay(): Promise<void> {
 export function _resetGpuRelayForTests(): void {
   nodes.clear(); byOwner.clear(); legs.clear(); badMachines.clear(); busy.clear(); rents.clear();
   lastStraySweep = 0;
+  nodesLoaded = false;
   pingImpl = systemPing;
   if (timer) { clearInterval(timer); timer = null; }
   ticking = false;

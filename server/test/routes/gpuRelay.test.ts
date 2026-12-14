@@ -71,7 +71,7 @@ describe('GET /gpu-relay/node/:file', () => {
     expect(res.statusCode).toBe(200);
     expect(res.body).toContain('MTX_SHA256=');
     expect(res.body).toContain('FFMPEG_SHA256=');
-    for (const f of ['transcode.sh', 'nvenc_onegpu.c']) {
+    for (const f of ['transcode.sh', 'nvenc_onegpu.c', 'watchdog.sh']) {
       expect((await app.inject({ method: 'GET', url: `/gpu-relay/node/${f}`, remoteAddress: ip() })).statusCode).toBe(200);
     }
     for (const f of ['..%2Fsrc%2Fconfig.ts', 'env', '.env']) {
@@ -87,5 +87,29 @@ describe('POST /gpu-relay/node/ready', () => {
     expect((await post({ encoder: 'nvenc' })).statusCode).toBe(400);
     expect((await post({ node: 'abc123', encoder: 'nvenc' }, '')).statusCode).toBe(400);
     expect((await post({ node: 'abc123', encoder: 'nvenc' })).statusCode).toBe(404);
+  });
+});
+
+describe('POST /gpu-relay/node/heartbeat', () => {
+  const post = (body: unknown, auth = 'Bearer t') => app.inject({ method: 'POST', url: '/gpu-relay/node/heartbeat', headers: { authorization: auth }, payload: body as object, remoteAddress: ip() });
+
+  it('says keep:false while the relay is off, so every box goes', async () => {
+    const res = await post({ node: 'abc123', instance: 5 });
+    expect(res.statusCode).toBe(410);
+    expect(res.json()).toEqual({ keep: false, reason: 'relay_off' });
+  });
+
+  it('wants a node id and token; an unknown node waits for the records, then goes', async () => {
+    relayOn();
+    expect((await post({ instance: 5 })).statusCode).toBe(400);
+    expect((await post({ node: 'abc123' }, '')).statusCode).toBe(400);
+    const early = await post({ node: 'abc123', instance: 5 });
+    expect(early.statusCode).toBe(503);
+    expect(early.body).not.toContain('keep');
+    const gr = await import('../../src/lib/gpuRelay.js');
+    await gr.startGpuRelay();
+    const res = await post({ node: 'abc123', instance: 'x' });
+    expect(res.statusCode).toBe(404);
+    expect(res.json()).toEqual({ keep: false, reason: 'unknown_node' });
   });
 });

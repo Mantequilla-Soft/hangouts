@@ -667,6 +667,56 @@ describe('money guards', () => {
   });
 });
 
+describe('heartbeat (the box\'s watchdog)', () => {
+  it('keeps a booting or ready box and tells it its instance id', async () => {
+    gr.ensureNode('badadib');
+    await gr._settleForTests();
+    const n = gr._nodesForTests()[0];
+    expect(n.phase).toBe('booting');
+    expect(gr.nodeHeartbeat(n.id, tokenOf(), n.instanceId)).toEqual({ keep: true, instance: n.instanceId });
+    // A box that does not know its own id gets it.
+    expect(gr.nodeHeartbeat(n.id, tokenOf(), null)).toEqual({ keep: true, instance: n.instanceId });
+    bootInstance(n.instanceId!);
+    await gr.nodeReady(n.id, tokenOf(), 'nvenc');
+    await gr._tickForTests();
+    expect(n.phase).toBe('ready');
+    expect(gr.nodeHeartbeat(n.id, tokenOf(), n.instanceId)).toMatchObject({ keep: true });
+  });
+
+  it('lets the box go when the node is ending, it is an earlier box of the node, or the token is wrong', async () => {
+    gr.ensureNode('badadib');
+    await gr._settleForTests();
+    const n = gr._nodesForTests()[0];
+    const token = tokenOf();
+    expect(gr.nodeHeartbeat(n.id, 'wrong-token', n.instanceId)).toEqual({ keep: false, reason: 'denied' });
+    expect(gr.nodeHeartbeat(n.id, token, n.instanceId! + 1)).toEqual({ keep: false, reason: 'other_box' });
+    n.phase = 'destroying';
+    expect(gr.nodeHeartbeat(n.id, token, n.instanceId)).toEqual({ keep: false, reason: 'ending' });
+    n.phase = 'failed';
+    expect(gr.nodeHeartbeat(n.id, token, null)).toEqual({ keep: false, reason: 'ending' });
+  });
+
+  it('a node it has no record of: wait while the records load, then go', async () => {
+    expect(gr.nodeHeartbeat('ghost1234', 'whatever', 7)).toBeNull();
+    await gr.startGpuRelay();
+    expect(gr.nodeHeartbeat('ghost1234', 'whatever', 7)).toEqual({ keep: false, reason: 'unknown_node' });
+  });
+
+  it('every box goes while the relay is off', async () => {
+    gr.ensureNode('badadib');
+    await gr._settleForTests();
+    const n = gr._nodesForTests()[0];
+    Object.assign(config, { GPU_RELAY_MODE: 'off' });
+    expect(gr.nodeHeartbeat(n.id, tokenOf(), n.instanceId)).toEqual({ keep: false, reason: 'relay_off' });
+  });
+
+  it('the box\'s onstart starts the watchdog before the setup', () => {
+    const wd = gr.ONSTART.indexOf('/gpu-relay/node/watchdog.sh');
+    expect(wd).toBeGreaterThan(0);
+    expect(gr.ONSTART.indexOf('nohup setsid bash /opt/relay/watchdog.sh')).toBeLessThan(gr.ONSTART.indexOf('exec bash /root/relay-bootstrap.sh'));
+  });
+});
+
 describe('start', () => {
   it('destroys boxes with our label that it has no record of, and nobody else\'s', async () => {
     fake.instances.set(1, { id: 1, label: 'hangouts-relay:ghost1' });

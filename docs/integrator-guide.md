@@ -600,6 +600,17 @@ talks WHIP to `${PUBLIC_WHIP_BASE}/<owner>/<slug>`.
   A streamer who hits one goes straight to the ingress (status `failed`, error
   `busy`, `budget` or `daily_limit`). Each destroyed box is logged with its
   estimated cost.
+- The box also watches itself (`server/gpu-relay-node/watchdog.sh`, started
+  before its setup). Every minute it calls `POST /gpu-relay/node/heartbeat`. It
+  destroys itself with the key vast gives each instance (a key that can only
+  start, stop or destroy that one instance) in two cases. The first is when the
+  API answers `keep: false`: the API has no record of the node, is ending it,
+  sees an earlier box of the node, or has the relay off. The second is when the
+  API has not answered `keep: true` for 15 minutes, or 2 hours while a stream
+  runs through the box. A box that cannot fetch its setup within 15 minutes
+  destroys itself too. So a box never keeps running, and costing money, after
+  the API that rented it is gone. A proxy's error page counts as no answer,
+  never as a go.
 - The box fetches its setup from this API (`/gpu-relay/node/*`, pinned and
   checksummed downloads) and reports ready with a token only it has. Its ffmpeg
   publishes back through `/whip/_relay/<rid>`; the LiveKit stream key never leaves

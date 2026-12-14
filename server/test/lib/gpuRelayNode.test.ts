@@ -1,0 +1,207 @@
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { createServer, type Server } from 'node:http';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, statSync, existsSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { ONSTART } from '../../src/lib/gpuRelay.js';
+
+/**
+ * The box's own scripts, run for real (bash + curl) against a stub of this
+ * API and of vast's API: the watchdog (gpu-relay-node/watchdog.sh) and vast's
+ * onstart (ONSTART). Everything they write goes to a temp dir.
+ */
+
+const WATCHDOG = fileURLToPath(new URL('../../gpu-relay-node/watchdog.sh', import.meta.url));
+
+interface Seen { method: string; url: string; auth: string; body: string; at: number }
+
+let dir: string;
+let server: Server;
+let base: string;
+let seen: Seen[];
+let started: number;
+let kids: ChildProcess[];
+/** The stub's answer to a heartbeat (n: how many came before). */
+let beat: (n: number) => { status: number; body: string; type?: string };
+let destroy: (n: number) => { status: number; body: string };
+let served: Record<string, string>;
+
+beforeEach(async () => {
+  dir = mkdtempSync(join(tmpdir(), 'relay-node-'));
+  mkdirSync(join(dir, 'proc'));
+  seen = []; kids = []; served = {};
+  beat = () => ({ status: 200, body: '{"keep":true,"instance":4242}' });
+  destroy = () => ({ status: 200, body: '{"success": true}' });
+  server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const url = req.url ?? '';
+      seen.push({ method: req.method ?? '', url, auth: String(req.headers.authorization ?? ''), body, at: Date.now() - started });
+      let r: { status: number; body: string; type?: string };
+      if (url === '/gpu-relay/node/heartbeat') r = beat(seen.filter((s) => s.url === url).length - 1);
+      else if (url.startsWith('/vast/instances/') && req.method === 'DELETE') r = destroy(seen.filter((s) => s.method === 'DELETE').length - 1);
+      else if (url.startsWith('/gpu-relay/node/') && served[url.slice(16)] !== undefined) r = { status: 200, body: served[url.slice(16)], type: 'text/plain' };
+      else r = { status: 404, body: '<html><body>Not Found</body></html>', type: 'text/html' };
+      res.writeHead(r.status, { 'Content-Type': r.type ?? 'application/json' });
+      res.end(r.body);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  base = `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`;
+  started = Date.now();
+});
+
+afterEach(async () => {
+  for (const k of kids) { try { process.kill(-k.pid!, 'SIGKILL'); } catch { /* gone */ } }
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  rmSync(dir, { recursive: true, force: true });
+});
+
+function env(over: Record<string, string> = {}): NodeJS.ProcessEnv {
+  return {
+    PATH: process.env.PATH, HOME: dir,
+    RELAY_DIR: join(dir, 'relay'), RELAY_BEAT_SEC: '0.2', RELAY_LOST_SEC: '2', RELAY_LOST_STREAM_SEC: '4',
+    RELAY_VAST_API: `${base}/vast`, RELAY_PROC_DIR: join(dir, 'proc'), RELAY_VAST_KEY_FILE: join(dir, 'vast_api_key'),
+    RELAY_PUBLIC_BASE: base, RELAY_NODE_ID: 'node123abc', RELAY_NODE_TOKEN: 'node-token-1',
+    CONTAINER_ID: '4242', CONTAINER_API_KEY: 'instance-key-1',
+    ...over,
+  };
+}
+
+function run(file: string, e: NodeJS.ProcessEnv): ChildProcess {
+  const k = spawn('bash', [file], { env: e, detached: true, stdio: 'ignore' });
+  kids.push(k);
+  return k;
+}
+
+async function until(cond: () => boolean, ms: number): Promise<boolean> {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (cond()) return true;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return cond();
+}
+
+const deletes = () => seen.filter((s) => s.method === 'DELETE');
+const beats = () => seen.filter((s) => s.url === '/gpu-relay/node/heartbeat');
+
+describe('the box\'s watchdog', () => {
+  it('beats with its node token and instance, and destroys the box at once when the API lets it go', async () => {
+    beat = (n) => (n < 2 ? { status: 200, body: '{"keep":true,"instance":4242}' } : { status: 410, body: '{"keep":false,"reason":"ending"}' });
+    run(WATCHDOG, env());
+    expect(await until(() => deletes().length > 0, 5000)).toBe(true);
+    expect(beats().length).toBe(3);
+    expect(beats()[0].auth).toBe('Bearer node-token-1');
+    expect(JSON.parse(beats()[0].body)).toEqual({ node: 'node123abc', instance: 4242, streaming: false });
+    expect(deletes()[0]).toMatchObject({ url: '/vast/instances/4242/', auth: 'Bearer instance-key-1' });
+    // The keys sit in root-only files, for curl's -H @file.
+    expect(statSync(join(dir, 'relay', '.vast-auth')).mode & 0o077).toBe(0);
+    expect(statSync(join(dir, 'relay', '.beat-auth')).mode & 0o077).toBe(0);
+  }, 10_000);
+
+  it('a proxy\'s page is no answer (not a go, not a keep): the box goes once the API has been quiet RELAY_LOST_SEC', async () => {
+    // Alternating: a 404 page, and a 200 page from something that is not the API.
+    beat = (n) => (n % 2
+      ? { status: 200, body: '<html><body>Just a moment...</body></html>', type: 'text/html' }
+      : { status: 404, body: '<html><body>Not Found</body></html>', type: 'text/html' });
+    run(WATCHDOG, env());
+    expect(await until(() => deletes().length > 0, 6000)).toBe(true);
+    // date +%s ticks in whole seconds: at least RELAY_LOST_SEC - 1.
+    expect(deletes()[0].at).toBeGreaterThanOrEqual(900);
+    expect(beats().length).toBeGreaterThan(3);
+  }, 10_000);
+
+  it('an answer that says keep resets the clock', async () => {
+    // Quiet, then one keep at ~1.2 s, then quiet again: no destroy before ~3 s.
+    beat = (n) => (n === 6 ? { status: 200, body: '{"keep":true,"instance":4242}' } : { status: 502, body: 'bad gateway', type: 'text/plain' });
+    run(WATCHDOG, env());
+    expect(await until(() => deletes().length > 0, 7000)).toBe(true);
+    const keepAt = beats()[6].at;
+    expect(deletes()[0].at - keepAt).toBeGreaterThanOrEqual(900);
+  }, 10_000);
+
+  it('waits longer while it carries a stream (an ffmpeg runs), and says so', async () => {
+    mkdirSync(join(dir, 'proc', '77'));
+    writeFileSync(join(dir, 'proc', '77', 'comm'), 'ffmpeg\n');
+    mkdirSync(join(dir, 'proc', '78'));
+    writeFileSync(join(dir, 'proc', '78', 'comm'), 'mediamtx\n');
+    beat = () => ({ status: 503, body: '{"error":"starting"}' });
+    run(WATCHDOG, env({ RELAY_LOST_STREAM_SEC: '5' }));
+    await new Promise((r) => setTimeout(r, 3000));
+    expect(deletes()).toEqual([]);
+    expect(JSON.parse(beats()[0].body).streaming).toBe(true);
+    expect(await until(() => deletes().length > 0, 6000)).toBe(true);
+    expect(deletes()[0].at).toBeGreaterThanOrEqual(3900);
+  }, 14_000);
+
+  it('without CONTAINER_ID it takes the id from the API, and the key from vast\'s key file', async () => {
+    writeFileSync(join(dir, 'vast_api_key'), 'file-key-2\n');
+    beat = (n) => (n < 1 ? { status: 200, body: '{"keep":true,"instance":777}' } : { status: 404, body: '{"keep":false,"reason":"unknown_node"}' });
+    run(WATCHDOG, env({ CONTAINER_ID: '', CONTAINER_API_KEY: '' }));
+    expect(await until(() => deletes().length > 0, 5000)).toBe(true);
+    expect(JSON.parse(beats()[0].body).instance).toBeNull();
+    expect(JSON.parse(beats()[1].body).instance).toBe(777);
+    expect(deletes()[0]).toMatchObject({ url: '/vast/instances/777/', auth: 'Bearer file-key-2' });
+  }, 10_000);
+
+  it('keeps trying when vast refuses the destroy', async () => {
+    beat = () => ({ status: 410, body: '{"keep":false,"reason":"relay_off"}' });
+    destroy = (n) => (n < 2 ? { status: 500, body: '{"error":"server"}' } : { status: 200, body: '{"success": true}' });
+    run(WATCHDOG, env());
+    expect(await until(() => deletes().length >= 3, 5000)).toBe(true);
+    // Once vast took it, it asks again only after a long wait.
+    await new Promise((r) => setTimeout(r, 600));
+    expect(deletes().length).toBe(3);
+  }, 10_000);
+
+  it('runs only once per box', async () => {
+    beat = () => ({ status: 200, body: '{"keep":true,"instance":4242}' });
+    run(WATCHDOG, env());
+    await until(() => beats().length > 0, 3000);
+    const second = run(WATCHDOG, env());
+    const code = await new Promise<number | null>((resolve) => second.on('exit', resolve));
+    expect(code).toBe(0);
+  }, 10_000);
+});
+
+describe('vast\'s onstart', () => {
+  /** ONSTART with its box paths moved into the temp dir, and a fake apt-get. */
+  function onstart(): string {
+    const script = ONSTART.replaceAll('/root/', `${dir}/root/`).replaceAll('/opt/relay', `${dir}/opt/relay`);
+    // Nothing left that would write to the real /root or /opt.
+    expect(script.replaceAll(dir, 'TMP')).not.toMatch(/(?<!TMP)\/root\/|(?<!TMP)\/opt\/relay/);
+    mkdirSync(join(dir, 'root'));
+    mkdirSync(join(dir, 'bin'));
+    writeFileSync(join(dir, 'bin', 'apt-get'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const file = join(dir, 'onstart.sh');
+    writeFileSync(file, script);
+    return file;
+  }
+
+  it('starts the watchdog, then runs the setup', async () => {
+    const file = onstart();
+    served['watchdog.sh'] = `echo watchdog >> ${dir}/ran\n`;
+    served['bootstrap.sh'] = `echo bootstrap >> ${dir}/ran\n`;
+    const k = run(file, { ...env(), PATH: `${dir}/bin:${process.env.PATH}` });
+    await new Promise((resolve) => k.on('exit', resolve));
+    expect(await until(() => existsSync(join(dir, 'ran')) && readFileSync(join(dir, 'ran'), 'utf8').split('\n').length >= 3, 3000)).toBe(true);
+    expect(readFileSync(join(dir, 'ran'), 'utf8').split('\n').sort()).toEqual(['', 'bootstrap', 'watchdog']);
+    expect(deletes()).toEqual([]);
+  }, 10_000);
+
+  it('a box that cannot get its setup from the API destroys itself', async () => {
+    const file = onstart();
+    writeFileSync(join(dir, 'root', '.vast_api_key'), 'file-key-3\n');
+    const k = run(file, { ...env({ CONTAINER_API_KEY: '', RELAY_BOOT_FETCH_SEC: '0' }), PATH: `${dir}/bin:${process.env.PATH}` });
+    const code = await new Promise<number | null>((resolve) => k.on('exit', resolve));
+    expect(code).toBe(0);
+    expect(deletes()).toHaveLength(1);
+    expect(deletes()[0]).toMatchObject({ url: '/vast/instances/4242/', auth: 'Bearer file-key-3' });
+    expect(readFileSync(join(dir, 'root', 'relay-boot.log'), 'utf8')).toContain('destroys itself');
+  }, 10_000);
+});
