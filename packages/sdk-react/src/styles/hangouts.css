@@ -8731,3 +8731,43 @@
   background: var(--hh-success, #16a34a);
   flex-shrink: 0;
 }
+
+/* --- GPU relay status line (GpuRelayStatusLine): the streamer's GPU server
+   for OBS. Flat: a tone-coloured edge and dot, the text in the theme colour. */
+.hh-gpurelay {
+  --hh-gpurelay-tone: var(--hh-text-muted);
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--hh-border-light);
+  border-left: 3px solid var(--hh-gpurelay-tone);
+  border-radius: 8px;
+  background: var(--hh-surface);
+  color: var(--hh-text);
+  font-size: 0.8rem;
+  line-height: 1.4;
+}
+.hh-gpurelay--busy { --hh-gpurelay-tone: #4f8cff; }
+.hh-gpurelay--ok { --hh-gpurelay-tone: var(--hh-success); }
+.hh-gpurelay--live { --hh-gpurelay-tone: var(--hh-danger); }
+.hh-gpurelay--warn { --hh-gpurelay-tone: #f1c40f; }
+.hh-gpurelay__dot {
+  flex: none;
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 50%;
+  background: var(--hh-gpurelay-tone);
+}
+.hh-gpurelay--busy .hh-gpurelay__dot { animation: hh-gpurelay-blink 1.2s ease-in-out infinite; }
+@keyframes hh-gpurelay-blink { 50% { opacity: 0.3; } }
+@media (prefers-reduced-motion: reduce) {
+  .hh-gpurelay--busy .hh-gpurelay__dot { animation: none; }
+}
+.hh-gpurelay__body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 0.15rem; }
+.hh-gpurelay__text { overflow-wrap: anywhere; }
+.hh-gpurelay__title { font-weight: 700; }
+.hh-gpurelay__note { color: var(--hh-text-secondary); font-size: 0.75rem; }
+.hh-gpurelay__action { flex: none; }
+/* In the studio's OBS dialog: the dialog's own margins. */
+.hh-studio__obs-modal .hh-gpurelay { margin: 0.7rem 0.9rem 0; }

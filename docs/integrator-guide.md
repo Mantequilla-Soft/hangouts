@@ -320,8 +320,9 @@ Errors throw `HangoutsApiError` with `status` and `body`. Methods cover auth, ro
 `fetchRecordingFile`, `uploadRecording`), DVR (`startDvr`, `stopDvr`, `clipDvr`,
 `dvrStatus`), restream (`startStream`, `stopStream`, `getStreamStatus`), streams
 (`updateStreamPost`, `setBroadcasting`, `startWhipIngress`, `stopWhipIngress`),
-boosts (`getBoostConfig`, `updateBoostConfig`), events and presence, games, and Pro
-(`getPremiumStatus`, `listPremiumUsers`, `startProTrial`). Newer routes (chat backlog,
+boosts (`getBoostConfig`, `updateBoostConfig`), events and presence, games, Pro
+(`getPremiumStatus`, `listPremiumUsers`, `startProTrial`) and the GPU relay
+(`getGpuRelayStatus`, `warmGpuRelay`). Newer routes (chat backlog,
 polls, raids, battles, captions, overlays, vertical, highlights, rewind, podcast) are
 called by the React SDK with `fetch`; use the routes directly from other clients.
 
@@ -334,9 +335,9 @@ Track names (`tracks.ts`): `studio-program` (the composited video), `studio-mix`
 | Component | Needs | Key props |
 |---|---|---|
 | `HangoutsProvider` | | `apiBaseUrl`*, `livekitServerUrl` (default `wss://livekit.3speak.tv`), `sessionToken`, `username`, `aioha`, `imageServerApiKey` (enables the image picker), `theme`, `premiumApiBaseUrl`, `pro` (VSC checkout config), `onRequestAuth` (lazy sign-in). |
-| `HangoutsRoom` | provider | `roomName`*, `onLeave`, `onEnded`, `onError`, `embedded`, `maxHeight`, `video`, `guestFallback`, `getShareUrl(room, origin)`, `notificationSounds` (true), `pushToTalk`, `obsBaseUrl` (`""` hides OBS), `onVideoHandoff` / `onAudioHandoff` (recording files to your uploader, conference rooms), `onGameEnd`, `onActiveGameChange`. Stream props passed to the studio: `onStreamStart(post)`, `onStreamVod(result)`, `renderPostExtras`, `canPublishVod`, `isUnlisted`, `watermarkLogoUrl`, `captions`, `phoneSourceLabels`, and `standaloneViewerEmbed` for the viewer. |
+| `HangoutsRoom` | provider | `roomName`*, `onLeave`, `onEnded`, `onError`, `embedded`, `maxHeight`, `video`, `guestFallback`, `getShareUrl(room, origin)`, `notificationSounds` (true), `pushToTalk`, `obsBaseUrl` (`""` hides OBS), `onVideoHandoff` / `onAudioHandoff` (recording files to your uploader, conference rooms), `onGameEnd`, `onActiveGameChange`. Stream props passed to the studio: `onStreamStart(post)`, `onStreamVod(result)`, `renderPostExtras`, `canPublishVod`, `isUnlisted`, `watermarkLogoUrl`, `captions`, `phoneSourceLabels`, `gpuRelayLabels`, and `standaloneViewerEmbed` for the viewer. |
 | `RoomLobby` | provider | `onJoinRoom`*, `onRoomCreated(room, { notifyOnHive, announceType })` (you post the Hive announcement), `allowGuestBrowse`, `allowStandalone`, `createOnly`, `defaultMode`, `defaultCreateOpen`, `stepped`, `fetchRooms`, `renderAnnounceOptions`, `renderDescriptionEditor`, `renderStandaloneExtras`, `labels`, `stepLabels`, `locale`, `isPremium`, `upsellPerks`. |
-| `StandaloneStudio` | inside `LiveKitRoom` + `BoostStoreProvider` (HangoutsRoom does this) | `roomName`*, `title`*, `onEndRoom`*, `onClose`, `shareUrl`, `initialPost`, `onStreamStart`, `onStreamVod`, `canPublishVod`, `isUnlisted`, `watermarkLogoUrl`, `obsBaseUrl`, `captions`, `phoneSourceLabels`, `isPremium`. |
+| `StandaloneStudio` | inside `LiveKitRoom` + `BoostStoreProvider` (HangoutsRoom does this) | `roomName`*, `title`*, `onEndRoom`*, `onClose`, `shareUrl`, `initialPost`, `onStreamStart`, `onStreamVod`, `canPublishVod`, `isUnlisted`, `watermarkLogoUrl`, `obsBaseUrl`, `captions`, `phoneSourceLabels`, `gpuRelayLabels`, `isPremium`. |
 | `StandaloneWatch` | provider | `roomName`*, `children`*, `connecting`, `audioMuted`, `onRaid(target)`, `liveLabels`. Joins by itself (signed in or guest) and provides the stream context to its children. |
 | `StreamVideo`, `StreamViewerCount`, `StreamQualityControl`, `StreamCaptions`, `StreamPollCard`, `StreamBoostGoal`, `StreamBattleBar`, `RaidBanner`, `CollabRequest`, `ChatPanel` | inside `StandaloneWatch` | Building blocks of a watch page. `StreamVideo`: `format: 'landscape'\|'vertical'\|'auto'`, `showLiveBadge`, `showBoostGoal`, `showBattle`. `ChatPanel`: `readOnly`, `readOnlyNotice`, `onMessageSent(text)`, `showPolls`. |
 | `StandaloneViewer` | inside `LiveKitRoom` | The ready-made full viewer HangoutsRoom uses: `roomName`, `title`, `hostIdentity`, `onLeave`, `isGuest`, `boostConfig`, `embed`. |
@@ -345,6 +346,7 @@ Track names (`tracks.ts`): `studio-program` (the composited video), `studio-mix`
 | Boosts | | `SendBoostDialog`, `BoostOverlay`, `BoostAlerts`, `BoostHistoryPanel`, `BoostSettingsPanel`, `BoostTopSupporters`. |
 | Points shop | inside the room (the host panels also work without one) | Viewers: `PointsShopActions` ("Use points" menu) and the single dialogs (`HighlightMessageDialog`, `ReadAloudDialog`, `SuggestPollDialog`, `RedeemRewardDialog`, `BountyDialog`, `UnlockStickersDialog`). Host: `PollSuggestionsPanel`, `ChannelRewardsPanel`, `BountiesPanel` (in `StudioLivePanel`), `ReadAloudAlerts`, `BuyStreamTimeButton`. Text: `ShopLabels`. Looks: `COSMETIC_LOOKS`. |
 | Pro | | `ProPlans`, `ProUpsellDialog`, `SubscriberTicker`. |
+| GPU relay | provider not needed | `GpuRelayStatusLine`: `relay` (from `useGpuRelay`), `labels` (`GpuRelayLabels`), `streamLive`. One line for the streamer's relay box with Start / Try again; nothing while the relay is off for them. The studio's OBS dialog shows it. For your own layout: `describeGpuRelay(status, { streamLive })` says what to show, `fillGpuRelayLabel` fills `{box}`, `{min}`, `{elapsed}`. |
 | Conference parts | inside `LiveKitRoom` | `SpeakerStage`, `AudienceSection`, `RoomControls`, `ParticipantTile`, `HostControlsPanel`, `RoomHeader`, `GamePanel`. |
 
 ### Main hooks
@@ -363,6 +365,7 @@ Track names (`tracks.ts`): `studio-program` (the composited video), `studio-mix`
 | `useWhipIngress(room)` | `start({ transcode, source: 'obs'\|'phone' })`, `stop()`, `info` |
 | `useRecording(room)`, `useStreaming(room)` | conference recording; restream to YouTube/Twitch/a custom server |
 | `usePremiumStatus(user?)`, `useProTrial()` | Pro status; the one-time trial |
+| `useGpuRelay({ apiBaseUrl, token, warmOnMount?, active? })` | `{ status, eligible, busy, warm(), refresh() }`: the streamer's GPU relay box, read every 5 s while it starts and every 15 s otherwise while `active`. `warmOnMount` starts the box once per mount (the OBS dock). Works with the OBS dock's session token too. No provider needed. |
 | `useEventList()`, `useUserPresence(user)` | events; is a user in a room now |
 | `useStreamContext()`, `useStreamLive()`, `useStreamFormats()` | inside `StandaloneWatch` |
 | `useChess`, `useFastDraw`, `useWordGuess` | games |
@@ -410,7 +413,7 @@ track, so whatever the host sees is what everyone gets.
 |---|---|---|
 | Scenes | `cam`, `fullscreen` (one source), `overlay` (source plus a movable camera picture), `split` (side by side), `splitv` (stacked, used with a guest). The last setup is restored from browser storage. | |
 | Sources | Camera and mic, up to 4 screen shares, image, GIF and video files (100 MB), music files, extra audio inputs, all through a mixer with faders and meters. | |
-| OBS source (Pro) | A WHIP ingress joins as `obs-ingress-<room>`; the studio draws it as a source. | `POST /rooms/:name/ingress { source: 'obs' }` |
+| OBS source (Pro) | A WHIP ingress joins as `obs-ingress-<room>`; the studio draws it as a source. With the GPU relay on for the host, OBS gets an address on this API and the stream goes through their relay box once it is ready (see Templates); the dialog shows the box (`gpuRelayLabels`) and starts it when opened. | `POST /rooms/:name/ingress { source: 'obs' }` |
 | Phone or tablet screen (free) | A guide, per computer (Mac, Windows, Linux) and phone (iPhone/iPad, Android), to mirror the phone to this computer (AirPlay, an AirPlay receiver, UxPlay, scrcpy by cable or Wi-Fi, Wireless Display), then a button that opens the window share. No app on the phone, nothing through a server. Labels: `phoneSourceLabels`. | (window share; `POST /rooms/:name/ingress { source: 'phone' }` still serves a host's existing phone address) |
 | Quality | Low 640x360, medium 854x480, high 1280x720 (Pro). | |
 | Go live | Standby, live, paused. First live: `onStreamStart(post)`, `PATCH /live` (server stamps `liveAt`, applies the daily limit), VOD recording if chosen. `PATCH /broadcast` on every change and every 15 s. A reloaded studio resumes a stream that is still broadcasting. Caps: free 30 min, Pro 4 h. | `/post`, `/live`, `/broadcast` |
@@ -561,6 +564,19 @@ talks WHIP to `${PUBLIC_WHIP_BASE}/<owner>/<slug>`.
   about five minutes. A stream that starts before the box is ready, or while it
   fails, goes straight to the ingress as before and stays that way until OBS
   reconnects.
+- The studio's OBS source uses the same box. For an eligible host,
+  `POST /rooms/:name/ingress { source: 'obs' }` answers with
+  `${PUBLIC_WHIP_BASE}/studio/<room>/<stream key>` instead of the ingress address.
+  When OBS connects with a box ready, the API opens a leg on the box and OBS talks
+  to `/whip/studio/s/<token>`; without one the API hands the offer to the ingress
+  and OBS talks to the ingress directly, as before. The leg ends when the room's
+  ingress is gone or has not published for 90 s, when the ingress is deleted or
+  rebuilt, or when OBS reconnects. Room metadata `gpuRelay` lets a restarted API
+  pick the leg up again. A user on `GPU_RELAY_USERS` may add the OBS source
+  without Pro, for testing.
+- Two failures on one box (a stream through it that never publishes, or the box
+  out of reach when a stream starts) and it is destroyed; the next start or OBS
+  connect rents another. A stream that publishes through it clears the count.
 - `GET /gpu-relay/status` shows the streamer their box: `off`, `idle`, `starting`,
   `ready`, `live` or `failed`, with the GPU, the rough location and the encoder.
   Costs are never shown.

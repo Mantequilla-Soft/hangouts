@@ -1,4 +1,4 @@
-import type { Room, RoomVisibility, RoomMode, BoostConfig, CreateRoomResponse, JoinRoomResponse, AuthSession, ChallengeResponse, RecordingMode, RecordingLayout, RecordingStartResponse, RecordingStopResponse, RecordingStatusResponse, RecordingLayoutResponse, RecordingUploadResponse, RecordingFileResult, StreamPlatform, StreamStartResponse, StreamStopResponse, StreamStatusResponse, HangoutsEvent, CreateEventInput, UpdateEventInput, EventStatus, UserPresence, StartEventResponse, GameInfo, ActiveGame, GameStartResponse, GameActionResponse, WordCollection, StreamPost, WhipIngressInfo, StartWhipIngressOptions, PremiumStatus, PremiumSubscriber, StartProTrialResponse } from './types.js';
+import type { Room, RoomVisibility, RoomMode, BoostConfig, CreateRoomResponse, JoinRoomResponse, AuthSession, ChallengeResponse, RecordingMode, RecordingLayout, RecordingStartResponse, RecordingStopResponse, RecordingStatusResponse, RecordingLayoutResponse, RecordingUploadResponse, RecordingFileResult, StreamPlatform, StreamStartResponse, StreamStopResponse, StreamStatusResponse, HangoutsEvent, CreateEventInput, UpdateEventInput, EventStatus, UserPresence, StartEventResponse, GameInfo, ActiveGame, GameStartResponse, GameActionResponse, WordCollection, StreamPost, WhipIngressInfo, StartWhipIngressOptions, GpuRelayStatus, PremiumStatus, PremiumSubscriber, StartProTrialResponse } from './types.js';
 import { HangoutsApiError } from './errors.js';
 
 export interface HangoutsApiClientOptions {
@@ -334,6 +334,19 @@ export class HangoutsApiClient {
   /** Tear down the room's WHIP ingress. Host only. Safe to call when none exists. */
   async stopWhipIngress(roomName: string): Promise<void> {
     await this.request<{ ok: boolean }>('DELETE', `/rooms/${encodeURIComponent(roomName)}/ingress`);
+  }
+
+  /**
+   * The signed-in streamer's GPU relay server for OBS (only where the server
+   * has the relay on; see GpuRelayStatus). A server without it answers 404.
+   */
+  async getGpuRelayStatus(): Promise<GpuRelayStatus> {
+    return this.request<GpuRelayStatus>('GET', '/gpu-relay/status');
+  }
+
+  /** Start the streamer's GPU relay server now, so it is ready when OBS connects. */
+  async warmGpuRelay(): Promise<GpuRelayStatus> {
+    return this.request<GpuRelayStatus>('POST', '/gpu-relay/warm', {});
   }
 
   async listEvents(opts?: { status?: EventStatus; host?: string; limit?: number }): Promise<HangoutsEvent[]> {

@@ -373,6 +373,28 @@ export interface WhipIngressInfo {
   participantIdentity: string;
 }
 
+/**
+ * The streamer's GPU relay server for OBS (GET /gpu-relay/status). Only on a
+ * server that has the relay on; `eligible` says whether it is on for this
+ * streamer. Until the server is `ready`, OBS goes straight to the ingress.
+ */
+export interface GpuRelayStatus {
+  enabled: boolean;
+  eligible: boolean;
+  state: 'off' | 'idle' | 'starting' | 'ready' | 'live' | 'failed';
+  /** When the current state began (ms since epoch). */
+  since: number | null;
+  gpu: string | null;
+  /** Where the server is, as its host says ("Spain, ES"). */
+  location: string | null;
+  /** 'nvenc' (the GPU) or 'x264' (CPU). */
+  encoder: string | null;
+  /** Why it failed (no_offer, boot_timeout, ...). */
+  error: string | null;
+  /** Minutes until an unused ready server is switched off. */
+  idleMinutesLeft: number | null;
+}
+
 export interface StartWhipIngressOptions {
   /**
    * Re-encode the incoming stream to VP8 instead of forwarding OBS's H.264

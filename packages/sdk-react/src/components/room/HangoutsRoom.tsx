@@ -23,6 +23,7 @@ import { StandaloneStudio, type StreamVodResult } from './StandaloneStudio.js';
 import type { StudioCaptionsOptions } from '../../hooks/useStudioCaptions.js';
 import type { PhoneScreenSourceLabels } from './PhoneScreenSourceDialog.js';
 import type { ShopLabels } from '../../lib/shopLabels.js';
+import type { GpuRelayLabels } from '../../lib/gpuRelay.js';
 import { StandaloneViewer } from './StandaloneViewer.js';
 
 /** Prevents the screen from sleeping while the user is in a room.
@@ -242,9 +243,11 @@ export interface HangoutsRoomProps {
   /** Standalone host (studio) only: the points shop text (suggested polls,
    *  rewards, bounties, read-aloud, bought stream time), forwarded to StandaloneStudio. */
   shopLabels?: Partial<ShopLabels>;
+  /** The GPU relay line in the studio's OBS dialog, for translation (StandaloneStudio). */
+  gpuRelayLabels?: Partial<GpuRelayLabels>;
 }
 
-export function HangoutsRoom({ roomName, onLeave, onEnded, onError, embedded = false, maxHeight, onVideoHandoff, onAudioHandoff, video = false, guestFallback = false, getShareUrl, notificationSounds = true, obsBaseUrl = 'https://hangout.3speak.tv', pushToTalk = false, onGameEnd, onActiveGameChange, standaloneViewerEmbed = false, watermarkLogoUrl, onStreamStart, renderPostExtras, onStreamVod, canPublishVod = true, isUnlisted = false, captions, phoneSourceLabels, shopLabels }: HangoutsRoomProps) {
+export function HangoutsRoom({ roomName, onLeave, onEnded, onError, embedded = false, maxHeight, onVideoHandoff, onAudioHandoff, video = false, guestFallback = false, getShareUrl, notificationSounds = true, obsBaseUrl = 'https://hangout.3speak.tv', pushToTalk = false, onGameEnd, onActiveGameChange, standaloneViewerEmbed = false, watermarkLogoUrl, onStreamStart, renderPostExtras, onStreamVod, canPublishVod = true, isUnlisted = false, captions, phoneSourceLabels, shopLabels, gpuRelayLabels }: HangoutsRoomProps) {
   const room = useHangoutsRoom();
   const { isAuthenticated, apiClient } = useHangoutsContext();
   // Default chat closed on mobile — the stage needs the space more than the sidebar does.
@@ -476,6 +479,7 @@ export function HangoutsRoom({ roomName, onLeave, onEnded, onError, embedded = f
                   captions={captions}
                   phoneSourceLabels={phoneSourceLabels}
                   shopLabels={shopLabels}
+                  gpuRelayLabels={gpuRelayLabels}
                 />
               ) : (
                 <StandaloneViewer
