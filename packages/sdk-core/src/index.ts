@@ -20,6 +20,7 @@ export type {
   StreamPost,
   WhipIngressInfo,
   StartWhipIngressOptions,
+  GpuRelayStatus,
   BoostConfig,
   BoostEvent,
   BoostRejectReason,

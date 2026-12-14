@@ -67,7 +67,7 @@ Rooms close 300 s after the last participant leaves.
 | `PATCH /rooms/:name/post` | session, host | `{ title?, thumbnail?, description?, tags? }` | `{ post }`, the feed post details of a stream (merged into `meta.post`). |
 | `PATCH /rooms/:name/live` | session, host | `{ willPublishVod?, portrait? }` | `{ liveAt, willPublishVod, portrait }`. Stamps the go-live time once (server clock) and counts the stream for the free daily limit. 409 for OBS-driven rooms. A free host over the limit gets 429 and the room is closed. |
 | `PATCH /rooms/:name/broadcast` | session, host | `{ broadcasting* }` | `{ broadcasting }`. Start/Resume set true, Pause sets false; this is what puts a stream in the live feeds. 409 for OBS-driven rooms. |
-| `POST /rooms/:name/ingress` | session, host | `{ transcode?: boolean (default true), source?: 'obs'\|'phone' }` | `{ ingressId, whipUrl, streamKey, participantIdentity }`. Creates (or reuses) a LiveKit WHIP ingress that joins the room as `obs-ingress-<room>`; the studio uses it as a source. `source: 'obs'` is Pro (403 `{ error: 'pro_required' }`); `'phone'` (a phone or tablet screen app such as VDO.Ninja or Larix Screencaster) is free. `transcode` re-encodes to VP8 so every browser can decode it. The phone source is ONE ingress per host (`phone-<host>`, forwarded without transcoding: full resolution, ~0.05 s, almost no CPU; a Firefox without H.264 can't show it): the same address and key for every stream, moved into this room (and into each new room the host creates); 409 while it is sending into another of the host's rooms. An OBS ingress in the room gives way to it and the other way round (one outside feed per room). |
+| `POST /rooms/:name/ingress` | session, host | `{ transcode?: boolean (default true), source?: 'obs'\|'phone' }` | `{ ingressId, whipUrl, streamKey, participantIdentity }`. Creates (or reuses) a LiveKit WHIP ingress that joins the room as `obs-ingress-<room>`; the studio uses it as a source. `source: 'obs'` is Pro (403 `{ error: 'pro_required' }`); with the GPU relay on for the host, its `whipUrl` is `${PUBLIC_WHIP_BASE}/studio/<room>/<streamKey>` (see GPU relay for OBS). `'phone'` (a phone or tablet screen app such as VDO.Ninja or Larix Screencaster) is free. `transcode` re-encodes to VP8 so every browser can decode it. The phone source is ONE ingress per host (`phone-<host>`, forwarded without transcoding: full resolution, ~0.05 s, almost no CPU; a Firefox without H.264 can't show it): the same address and key for every stream, moved into this room (and into each new room the host creates); 409 while it is sending into another of the host's rooms. An OBS ingress in the room gives way to it and the other way round (one outside feed per room). |
 | `DELETE /rooms/:name/ingress` | session, host | | `{ ok: true }`. Deletes the room's OBS ingress; parks the phone's. |
 | `PATCH /rooms/:name/vertical` | session, host, 40/min | `{ on, x, w, follow: 'manual'\|'camera'\|'source', track }` | `{ vertical }`. The 9:16 phone crop (fractions of the frame width) kept in `meta.vertical`. |
 | `POST /rooms/:name/host` | session+ban, host | `{ newHost* }` | `{ host }`. Conference rooms only (403 for streams); the new host must be in the room. |
@@ -414,6 +414,24 @@ Errors carry `error`: `invalid_input` 400, `not_found` 404, `name_taken` 409,
 
 Template fields: `name*, title*, description, thumbnail (http(s) URL), tags (max 10), language, visibility, boost: { enabled, minBoostUsd, creatorPayoutAccount }, recording: { publishVod, allowClips }, announce: { enabled, community, communityTitle, declineRewards, rewardPowerup, beneficiaries }`. The answer adds `id, owner, slug, whipUrl, createdAt, updatedAt, lastLiveAt`.
 
+## GPU relay for OBS (optional)
+
+Off unless `GPU_RELAY_MODE` is set (see the integrator guide). Status and warm
+answer every signed-in user; `eligible: false` means the relay is not for them.
+
+| Route | Auth | Body | Answer |
+|---|---|---|---|
+| `GET /gpu-relay/status` | session (also the OBS dock), 60/min | | `{ enabled, eligible, state, since, gpu, location, encoder, error, idleMinutesLeft }`; `state`: `off \| idle \| starting \| ready \| live \| failed`. |
+| `POST /gpu-relay/warm` | session (also the OBS dock), 10/min | | The same answer; rents a box for the caller if they are eligible and have none. |
+| `GET /gpu-relay/node/:file` | none, 60/min | | The box's setup files (`bootstrap.sh`, `transcode.sh`, `nvenc_onegpu.c`, `watchdog.sh`); 404 while the relay is off. |
+| `POST /gpu-relay/node/ready` | `Authorization: Bearer <node token>`, 30/min | `{ node, encoder, note? }` | `{ ok: true }`; 404 unknown node, 401 wrong token. |
+| `POST /gpu-relay/node/heartbeat` | `Authorization: Bearer <node token>`, 30/min | `{ node, instance?, streaming? }` | The box's watchdog, every minute. `{ keep: true, instance }`, or `{ keep: false, reason }` and the box destroys itself (`reason`: `relay_off` 410, `unknown_node` 404, `denied` 401, `other_box` or `ending` 410). 503 while the API is still loading its records. |
+| `POST /whip/_relay/:rid` | `Authorization: Bearer <node token>`, 30/min | SDP offer (`application/sdp`), `?enc=nvenc\|x264` | 201 SDP answer from the ingress (public UDP candidates first), `Location: /whip/_relay/<rid>`. |
+| `DELETE /whip/_relay/:rid` | `Authorization: Bearer <node token>`, 30/min | | 200; ends the box's leg, not the stream. |
+| `POST /whip/studio/:room/:key` | the room's stream key in the path, 10/min | SDP offer (`application/sdp`) | The studio OBS source's address when the relay is on for the host (`POST /rooms/:name/ingress` hands it out). 201 SDP answer. Through the host's ready box: `Location: /whip/studio/s/<token>`. Otherwise straight from the ingress, `Location` on the ingress. 404 unknown room or key, 415 not SDP. |
+| `PATCH /whip/studio/s/:token` | token in path, 120/min | trickle ICE | passed to the box; 404 unknown token |
+| `DELETE /whip/studio/s/:token` | token in path, 30/min | | 200; ends the box's leg |
+
 ## Studio overlays
 
 | Route | Auth | Body | Answer |
@@ -465,7 +483,7 @@ Built-in plugins: chess, fast draw, word guess. Game state travels on the `game`
 inside the handlers and are described above.
 
 <!-- routes:start (generated by server/scripts/list-routes.ts, do not edit by hand) -->
-166 routes.
+176 routes.
 
 | Method | Path | preHandler | Rate limit | Query | Body (`*` = required) |
 |---|---|---|---|---|---|
@@ -506,6 +524,11 @@ inside the handlers and are described above.
 | POST | `/events/:id/start` | requireAuth | none |  |  |
 | GET | `/game-collections` | none | none |  |  |
 | GET | `/games` | none | none |  |  |
+| GET | `/gpu-relay/node/:file` | none | 60 / 1 minute |  |  |
+| POST | `/gpu-relay/node/heartbeat` | none | 30 / 1 minute |  |  |
+| POST | `/gpu-relay/node/ready` | none | 30 / 1 minute |  |  |
+| GET | `/gpu-relay/status` | requireAuth | 60 / 1 minute |  |  |
+| POST | `/gpu-relay/warm` | requireAuth | 10 / 1 minute |  |  |
 | GET | `/health` | none | none |  |  |
 | GET | `/overlay/:key` | none | 120 / 1 minute |  |  |
 | GET | `/podcast/files/:token/:file` | none | 60 / 1 minute |  |  |
@@ -632,7 +655,12 @@ inside the handlers and are described above.
 | GET | `/users/:account/cosmetics` | none | none |  |  |
 | GET | `/users/:account/points` | none | 60 / 1 minute |  |  |
 | GET | `/users/:account/points/history` | none | 60 / 1 minute |  |  |
+| DELETE | `/whip/_relay/:rid` | none | 30 / 1 minute |  |  |
+| POST | `/whip/_relay/:rid` | none | 30 / 1 minute |  |  |
 | POST | `/whip/:owner/:slug` | none | 10 / 1 minute |  |  |
 | DELETE | `/whip/s/:token` | none | 30 / 1 minute |  |  |
 | PATCH | `/whip/s/:token` | none | 120 / 1 minute |  |  |
+| POST | `/whip/studio/:room/:key` | none | 10 / 1 minute |  |  |
+| DELETE | `/whip/studio/s/:token` | none | 30 / 1 minute |  |  |
+| PATCH | `/whip/studio/s/:token` | none | 120 / 1 minute |  |  |
 <!-- routes:end -->

@@ -175,6 +175,15 @@ export {
 } from './components/room/PhoneScreenSourceDialog.js';
 export type { Delivery, JoinOptions } from './lib/hlsDelivery.js';
 
+// GPU relay for OBS streams: the streamer's GPU server, its status and a Start button.
+export { useGpuRelay, type UseGpuRelay, type UseGpuRelayOptions } from './hooks/useGpuRelay.js';
+export { GpuRelayStatusLine, type GpuRelayStatusLineProps } from './components/room/GpuRelayStatusLine.js';
+export {
+  gpuRelayApi, describeGpuRelay, fillGpuRelayLabel, gpuRelayBox, gpuRelayLabels, watchGpuRelay,
+  DEFAULT_GPU_RELAY_LABELS, GPU_RELAY_LABEL_KEYS, GPU_RELAY_BOOT_MINUTES,
+  type GpuRelayStatus, type GpuRelayState, type GpuRelayLabels, type GpuRelayLabelKey, type GpuRelayLine, type GpuRelayTone,
+} from './lib/gpuRelay.js';
+
 // Live captions (H11): host opt-in speech-to-text over the data channel, viewer overlay, on-device translation.
 export { useStudioCaptions, type StudioCaptions, type StudioCaptionsOptions } from './hooks/useStudioCaptions.js';
 export { useLiveCaptions, type LiveCaptionsState } from './hooks/useLiveCaptions.js';

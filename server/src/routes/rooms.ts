@@ -19,6 +19,8 @@ import {
 import { IngressState_Status, ParticipantInfo_State } from '@livekit/protocol';
 import { endHeadlessStreamForRoom, headlessViewerIdentity } from '../lib/headlessStreams.js';
 import { nextFreeStreamAt, recordGoLive, dailyLimitBody, obsProRequiredBody } from '../lib/streamQuota.js';
+import { isRelayTestUser } from '../lib/gpuRelay.js';
+import { studioObsWhipUrl, closeStudioRelay } from '../lib/studioObsRelay.js';
 import {
   type Delivery, chooseDelivery, ensureHlsSession, hlsEnabled, hlsPlaylistUrl, hlsUnavailable,
   hlsWeakFallbackEnabled, isMediaViewer,
@@ -1059,8 +1061,10 @@ export const roomRoutes: FastifyPluginAsync = async (fastify) => {
     // OBS is a Pro feature (lib/streamQuota.ts). The phone/tablet screen source
     // is free (owner 2026-11-15). It is the same WHIP ingress, so this is a
     // product line, not a technical one: the endpoint can't tell which app
-    // connects to it.
-    if (source !== 'phone' && !(await getUserStatus(request.username)).premium) {
+    // connects to it. GPU relay test accounts (GPU_RELAY_USERS, while the
+    // relay is on) may use OBS without Pro, as on the template path.
+    const premium = source === 'phone' ? false : (await getUserStatus(request.username!)).premium;
+    if (source !== 'phone' && !premium && !isRelayTestUser(request.username!)) {
       return reply.code(403).send(obsProRequiredBody());
     }
 
@@ -1072,6 +1076,7 @@ export const roomRoutes: FastifyPluginAsync = async (fastify) => {
         const here = (await ingressClient.listIngress({ roomName: name }))
           .filter((i) => i.participantIdentity === identity && !isPhoneIngress(i));
         await Promise.all(here.map((i) => ingressClient.deleteIngress(i.ingressId).catch(() => undefined)));
+        if (here.length) await closeStudioRelay(name);
         let phone = await findPhoneIngress(request.username!);
         if (phone && phone.roomName !== name && sendingElsewhere(phone)) {
           return reply.code(409).send({ message: 'Your phone is sending into another of your streams. Stop it in the app, then try again.' });
@@ -1120,6 +1125,7 @@ export const roomRoutes: FastifyPluginAsync = async (fastify) => {
       if (existing && existing.name !== desiredName) {
         try { await ingressClient.deleteIngress(existing.ingressId); } catch { /* already gone */ }
         existing = undefined;
+        await closeStudioRelay(name);
       }
 
       const info = existing ?? await ingressClient.createIngress(
@@ -1142,8 +1148,11 @@ export const roomRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.send({
         ingressId: info.ingressId,
         // OBS: paste this whole URL into the WHIP output. The stream key is
-        // the last path segment, so no bearer token is needed.
-        whipUrl: `${config.INGRESS_WHIP_URL}/${info.streamKey}`,
+        // the last path segment, so no bearer token is needed. With the GPU
+        // relay on for this host it is our address (lib/studioObsRelay.ts),
+        // which hands OBS to the host's GPU box when it is ready.
+        whipUrl: studioObsWhipUrl(request.username!, premium, name, info.streamKey)
+          ?? `${config.INGRESS_WHIP_URL}/${info.streamKey}`,
         streamKey: info.streamKey,
         participantIdentity: identity,
       });
@@ -1168,6 +1177,7 @@ export const roomRoutes: FastifyPluginAsync = async (fastify) => {
     if (meta.host !== request.username) return reply.forbidden('Only the host can remove OBS ingest');
 
     try {
+      await closeStudioRelay(name);
       const list = await ingressClient.listIngress({ roomName: name });
       // OBS's per-room ingress is deleted; the host's phone ingress is parked,
       // so its address keeps working for the next stream.

@@ -4,6 +4,9 @@ import { ConnectionQuality, ConnectionState, ParticipantEvent, Track, type Remot
 import { useHangoutsContext } from '../../context/HangoutsContext.js';
 import { usePremiumStatus } from '../../hooks/usePremiumStatus.js';
 import { useWhipIngress } from '../../hooks/useWhipIngress.js';
+import { useGpuRelay } from '../../hooks/useGpuRelay.js';
+import { GpuRelayStatusLine } from './GpuRelayStatusLine.js';
+import type { GpuRelayLabels } from '../../lib/gpuRelay.js';
 import { useUndecodableVideo } from '../../lib/undecodableVideo.js';
 import { PhoneScreenSourceDialog, DEFAULT_PHONE_SCREEN_LABELS, type PhoneScreenSourceLabels } from './PhoneScreenSourceDialog.js';
 import { useHandRaise } from '../../hooks/useHandRaise.js';
@@ -816,6 +819,9 @@ export interface StandaloneStudioProps {
   /** The points shop's text (host panels, read-aloud, extra stream time), for
    *  translation. English by default (see ShopLabels). */
   shopLabels?: Partial<ShopLabels>;
+  /** Text of the GPU relay line in the OBS dialog (GpuRelayStatusLine), for
+   *  translation. English by default. */
+  gpuRelayLabels?: Partial<GpuRelayLabels>;
 }
 
 
@@ -841,7 +847,7 @@ function rememberObsNeedsVp8(): void {
   try { localStorage.setItem(OBS_VP8_KEY, '1'); } catch { /* private mode: asks again next time */ }
 }
 
-export function StandaloneStudio({ roomName, title, onEndRoom, shareUrl, isPremium: isPremiumOverride, watermarkLogoUrl, initialPost, onStreamStart, renderPostExtras, onClose, onStreamVod, canPublishVod = true, isUnlisted = false, obsBaseUrl = 'https://hangout.3speak.tv', phoneSourceLabels, captions, shopLabels }: StandaloneStudioProps) {
+export function StandaloneStudio({ roomName, title, onEndRoom, shareUrl, isPremium: isPremiumOverride, watermarkLogoUrl, initialPost, onStreamStart, renderPostExtras, onClose, onStreamVod, canPublishVod = true, isUnlisted = false, obsBaseUrl = 'https://hangout.3speak.tv', phoneSourceLabels, captions, shopLabels, gpuRelayLabels }: StandaloneStudioProps) {
   // Resolves itself unless the integrator forces it. Starts false, so the
   // free-tier watermark and the short cap apply until premium is confirmed —
   // erring the safe way for a gate that's also enforced server-side.
@@ -1064,6 +1070,10 @@ export function StandaloneStudio({ roomName, title, onEndRoom, shareUrl, isPremi
   const [obsBusy, setObsBusy] = useState(false);
   const [obsError, setObsError] = useState('');
   const [obsLive, setObsLive] = useState(false);
+  // GPU relay (lib/gpuRelay.ts): the host's GPU server for OBS, where the
+  // server has the relay on for them. Read once (is it on for this host?),
+  // kept current while the OBS dialog is open or OBS is connected.
+  const gpuRelay = useGpuRelay({ apiBaseUrl, token: apiClient.getSessionToken?.(), active: obsOpen || obsLive });
   // This browser couldn't show OBS's H.264 as it is, so the OBS address was
   // swapped for a re-encoded (VP8) one: the dialog asks for the new address.
   const [obsSwitched, setObsSwitched] = useState(false);
@@ -2804,9 +2814,12 @@ export function StandaloneStudio({ roomName, title, onEndRoom, shareUrl, isPremi
     return () => { if (!guestIdentityRef.current) unpublishMonitor(); };
   }, [battle.onAir, ensureAudioGraph, publishMonitor, unpublishMonitor]);
 
+  const { eligible: relayEligible, warm: warmRelay } = gpuRelay;
   const openObsSetup = useCallback(async () => {
     setExternalKind('obs');
     externalKindRef.current = 'obs';
+    // The GPU server takes minutes to start: start it while OBS is set up.
+    if (relayEligible) void warmRelay();
     setObsBusy(true);
     setObsError('');
     try {
@@ -2827,7 +2840,7 @@ export function StandaloneStudio({ roomName, title, onEndRoom, shareUrl, isPremi
     } finally {
       setObsBusy(false);
     }
-  }, [startWhipIngress, whipError, roomName]);
+  }, [startWhipIngress, whipError, roomName, relayEligible, warmRelay]);
 
   // The phone / tablet screen: a guide to mirror it to this computer, then the
   // window is shared like any other (addShare). No ingress, no app on the phone.
@@ -5678,6 +5691,7 @@ export function StandaloneStudio({ roomName, title, onEndRoom, shareUrl, isPremi
                     Copy
                   </button>
                 </div>
+                <GpuRelayStatusLine relay={gpuRelay} labels={gpuRelayLabels} streamLive={obsLive} />
                 <p className="hh-studio__obs-note">
                   ⏱ OBS input reaches the studio with a short delay. To keep your voice
                   in sync with the picture, run <strong>everything through OBS</strong> —
@@ -5720,8 +5734,9 @@ export function StandaloneStudio({ roomName, title, onEndRoom, shareUrl, isPremi
               const obsSourceGone = obsLive && !shares.some((s) => s.id === OBS_SOURCE_ID);
               // OBS is a 3Speak Pro feature; the server refuses the ingress for
               // free hosts too (pro_required). A feed that is already connected
-              // can always be brought back.
-              const obsLocked = !isPremium && !obsLive;
+              // can always be brought back. A GPU relay test account may use
+              // OBS without Pro (the server lets it, while the relay is on).
+              const obsLocked = !isPremium && !relayEligible && !obsLive;
               return (
                 <button className="hh-studio__add-item" disabled={obsBusy || obsLocked}
                   onClick={() => { setAddMenuOpen(false); if (obsSourceGone) restoreObs(); else void openObsSetup(); }}

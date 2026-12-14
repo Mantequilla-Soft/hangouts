@@ -214,6 +214,7 @@ never write it directly. Every participant can read all of it.
 | `recordLayout`, `focusedIdentity`, `suppressScreenAutoFocus`, `chatOpen` | | Conference view state, so the recorder shows what the host sees. |
 | `recordBg`, `streamBg` | string | Backgrounds for the egress templates. |
 | `headless`, `templateId`, `watermark`, `whipSession` | | OBS-driven stream (see Templates). |
+| `gpuRelay` | `{ rid, nodeId }` | The OBS stream goes through a GPU relay box (see Templates). No address or credentials. |
 | `podcastLive` | | A podcast recording runs (`/streams` shows `podcast: true`). |
 | `eventId` | string | Room started from a scheduled event. |
 
@@ -319,8 +320,9 @@ Errors throw `HangoutsApiError` with `status` and `body`. Methods cover auth, ro
 `fetchRecordingFile`, `uploadRecording`), DVR (`startDvr`, `stopDvr`, `clipDvr`,
 `dvrStatus`), restream (`startStream`, `stopStream`, `getStreamStatus`), streams
 (`updateStreamPost`, `setBroadcasting`, `startWhipIngress`, `stopWhipIngress`),
-boosts (`getBoostConfig`, `updateBoostConfig`), events and presence, games, and Pro
-(`getPremiumStatus`, `listPremiumUsers`, `startProTrial`). Newer routes (chat backlog,
+boosts (`getBoostConfig`, `updateBoostConfig`), events and presence, games, Pro
+(`getPremiumStatus`, `listPremiumUsers`, `startProTrial`) and the GPU relay
+(`getGpuRelayStatus`, `warmGpuRelay`). Newer routes (chat backlog,
 polls, raids, battles, captions, overlays, vertical, highlights, rewind, podcast) are
 called by the React SDK with `fetch`; use the routes directly from other clients.
 
@@ -333,9 +335,9 @@ Track names (`tracks.ts`): `studio-program` (the composited video), `studio-mix`
 | Component | Needs | Key props |
 |---|---|---|
 | `HangoutsProvider` | | `apiBaseUrl`*, `livekitServerUrl` (default `wss://livekit.3speak.tv`), `sessionToken`, `username`, `aioha`, `imageServerApiKey` (enables the image picker), `theme`, `premiumApiBaseUrl`, `pro` (VSC checkout config), `onRequestAuth` (lazy sign-in). |
-| `HangoutsRoom` | provider | `roomName`*, `onLeave`, `onEnded`, `onError`, `embedded`, `maxHeight`, `video`, `guestFallback`, `getShareUrl(room, origin)`, `notificationSounds` (true), `pushToTalk`, `obsBaseUrl` (`""` hides OBS), `onVideoHandoff` / `onAudioHandoff` (recording files to your uploader, conference rooms), `onGameEnd`, `onActiveGameChange`. Stream props passed to the studio: `onStreamStart(post)`, `onStreamVod(result)`, `renderPostExtras`, `canPublishVod`, `isUnlisted`, `watermarkLogoUrl`, `captions`, `phoneSourceLabels`, and `standaloneViewerEmbed` for the viewer. |
+| `HangoutsRoom` | provider | `roomName`*, `onLeave`, `onEnded`, `onError`, `embedded`, `maxHeight`, `video`, `guestFallback`, `getShareUrl(room, origin)`, `notificationSounds` (true), `pushToTalk`, `obsBaseUrl` (`""` hides OBS), `onVideoHandoff` / `onAudioHandoff` (recording files to your uploader, conference rooms), `onGameEnd`, `onActiveGameChange`. Stream props passed to the studio: `onStreamStart(post)`, `onStreamVod(result)`, `renderPostExtras`, `canPublishVod`, `isUnlisted`, `watermarkLogoUrl`, `captions`, `phoneSourceLabels`, `gpuRelayLabels`, and `standaloneViewerEmbed` for the viewer. |
 | `RoomLobby` | provider | `onJoinRoom`*, `onRoomCreated(room, { notifyOnHive, announceType })` (you post the Hive announcement), `allowGuestBrowse`, `allowStandalone`, `createOnly`, `defaultMode`, `defaultCreateOpen`, `stepped`, `fetchRooms`, `renderAnnounceOptions`, `renderDescriptionEditor`, `renderStandaloneExtras`, `labels`, `stepLabels`, `locale`, `isPremium`, `upsellPerks`. |
-| `StandaloneStudio` | inside `LiveKitRoom` + `BoostStoreProvider` (HangoutsRoom does this) | `roomName`*, `title`*, `onEndRoom`*, `onClose`, `shareUrl`, `initialPost`, `onStreamStart`, `onStreamVod`, `canPublishVod`, `isUnlisted`, `watermarkLogoUrl`, `obsBaseUrl`, `captions`, `phoneSourceLabels`, `isPremium`. |
+| `StandaloneStudio` | inside `LiveKitRoom` + `BoostStoreProvider` (HangoutsRoom does this) | `roomName`*, `title`*, `onEndRoom`*, `onClose`, `shareUrl`, `initialPost`, `onStreamStart`, `onStreamVod`, `canPublishVod`, `isUnlisted`, `watermarkLogoUrl`, `obsBaseUrl`, `captions`, `phoneSourceLabels`, `gpuRelayLabels`, `isPremium`. |
 | `StandaloneWatch` | provider | `roomName`*, `children`*, `connecting`, `audioMuted`, `onRaid(target)`, `liveLabels`. Joins by itself (signed in or guest) and provides the stream context to its children. |
 | `StreamVideo`, `StreamViewerCount`, `StreamQualityControl`, `StreamCaptions`, `StreamPollCard`, `StreamBoostGoal`, `StreamBattleBar`, `RaidBanner`, `CollabRequest`, `ChatPanel` | inside `StandaloneWatch` | Building blocks of a watch page. `StreamVideo`: `format: 'landscape'\|'vertical'\|'auto'`, `showLiveBadge`, `showBoostGoal`, `showBattle`. `ChatPanel`: `readOnly`, `readOnlyNotice`, `onMessageSent(text)`, `showPolls`. |
 | `StandaloneViewer` | inside `LiveKitRoom` | The ready-made full viewer HangoutsRoom uses: `roomName`, `title`, `hostIdentity`, `onLeave`, `isGuest`, `boostConfig`, `embed`. |
@@ -344,6 +346,7 @@ Track names (`tracks.ts`): `studio-program` (the composited video), `studio-mix`
 | Boosts | | `SendBoostDialog`, `BoostOverlay`, `BoostAlerts`, `BoostHistoryPanel`, `BoostSettingsPanel`, `BoostTopSupporters`. |
 | Points shop | inside the room (the host panels also work without one) | Viewers: `PointsShopActions` ("Use points" menu) and the single dialogs (`HighlightMessageDialog`, `ReadAloudDialog`, `SuggestPollDialog`, `RedeemRewardDialog`, `BountyDialog`, `UnlockStickersDialog`). Host: `PollSuggestionsPanel`, `ChannelRewardsPanel`, `BountiesPanel` (in `StudioLivePanel`), `ReadAloudAlerts`, `BuyStreamTimeButton`. Text: `ShopLabels`. Looks: `COSMETIC_LOOKS`. |
 | Pro | | `ProPlans`, `ProUpsellDialog`, `SubscriberTicker`. |
+| GPU relay | provider not needed | `GpuRelayStatusLine`: `relay` (from `useGpuRelay`), `labels` (`GpuRelayLabels`), `streamLive`. One line for the streamer's relay box with Start / Try again; nothing while the relay is off for them. The studio's OBS dialog shows it. For your own layout: `describeGpuRelay(status, { streamLive })` says what to show, `fillGpuRelayLabel` fills `{box}`, `{min}`, `{elapsed}`. |
 | Conference parts | inside `LiveKitRoom` | `SpeakerStage`, `AudienceSection`, `RoomControls`, `ParticipantTile`, `HostControlsPanel`, `RoomHeader`, `GamePanel`. |
 
 ### Main hooks
@@ -362,6 +365,7 @@ Track names (`tracks.ts`): `studio-program` (the composited video), `studio-mix`
 | `useWhipIngress(room)` | `start({ transcode, source: 'obs'\|'phone' })`, `stop()`, `info` |
 | `useRecording(room)`, `useStreaming(room)` | conference recording; restream to YouTube/Twitch/a custom server |
 | `usePremiumStatus(user?)`, `useProTrial()` | Pro status; the one-time trial |
+| `useGpuRelay({ apiBaseUrl, token, warmOnMount?, active? })` | `{ status, eligible, busy, warm(), refresh() }`: the streamer's GPU relay box, read every 5 s while it starts and every 15 s otherwise while `active`. `warmOnMount` starts the box once per mount (the OBS dock). Works with the OBS dock's session token too. No provider needed. |
 | `useEventList()`, `useUserPresence(user)` | events; is a user in a room now |
 | `useStreamContext()`, `useStreamLive()`, `useStreamFormats()` | inside `StandaloneWatch` |
 | `useChess`, `useFastDraw`, `useWordGuess` | games |
@@ -409,7 +413,7 @@ track, so whatever the host sees is what everyone gets.
 |---|---|---|
 | Scenes | `cam`, `fullscreen` (one source), `overlay` (source plus a movable camera picture), `split` (side by side), `splitv` (stacked, used with a guest). The last setup is restored from browser storage. | |
 | Sources | Camera and mic, up to 4 screen shares, image, GIF and video files (100 MB), music files, extra audio inputs, all through a mixer with faders and meters. | |
-| OBS source (Pro) | A WHIP ingress joins as `obs-ingress-<room>`; the studio draws it as a source. | `POST /rooms/:name/ingress { source: 'obs' }` |
+| OBS source (Pro) | A WHIP ingress joins as `obs-ingress-<room>`; the studio draws it as a source. With the GPU relay on for the host, OBS gets an address on this API and the stream goes through their relay box once it is ready (see Templates); the dialog shows the box (`gpuRelayLabels`) and starts it when opened. | `POST /rooms/:name/ingress { source: 'obs' }` |
 | Phone or tablet screen (free) | A guide, per computer (Mac, Windows, Linux) and phone (iPhone/iPad, Android), to mirror the phone to this computer (AirPlay, an AirPlay receiver, UxPlay, scrcpy by cable or Wi-Fi, Wireless Display), then a button that opens the window share. No app on the phone, nothing through a server. Labels: `phoneSourceLabels`. | (window share; `POST /rooms/:name/ingress { source: 'phone' }` still serves a host's existing phone address) |
 | Quality | Low 640x360, medium 854x480, high 1280x720 (Pro). | |
 | Go live | Standby, live, paused. First live: `onStreamStart(post)`, `PATCH /live` (server stamps `liveAt`, applies the daily limit), VOD recording if chosen. `PATCH /broadcast` on every change and every 15 s. A reloaded studio resumes a stream that is still broadcasting. Caps: free 30 min, Pro 4 h. | `/post`, `/live`, `/broadcast` |
@@ -547,6 +551,73 @@ The LiveKit stream key never leaves the server: OBS talks to `/whip/s/<token>`.
 `GET /templates/:id/status` shows the state; `GET /overlay/:key` lets an OBS chat
 dock find the live room. A restart re-adopts streams whose ingress still publishes.
 
+### GPU relay (optional)
+
+With `GPU_RELAY_MODE` on, an eligible streamer's OBS stream goes through a rented
+GPU box (vast.ai) on its way to the ingress. The box decodes what OBS sends and
+encodes it again on the GPU (NVENC; x264 on boxes with 8+ cores when the GPU
+encoder does not work) at a steady bitrate. OBS keeps its settings and still
+talks WHIP to `${PUBLIC_WHIP_BASE}/<owner>/<slug>`.
+
+- A box is rented when the client asks for it (`POST /gpu-relay/warm`, e.g. when
+  the streamer opens the OBS dialog or the dock) or when OBS connects. Booting takes
+  about five minutes. A stream that starts before the box is ready, or while it
+  fails, goes straight to the ingress as before and stays that way until OBS
+  reconnects.
+- The studio's OBS source uses the same box. For an eligible host,
+  `POST /rooms/:name/ingress { source: 'obs' }` answers with
+  `${PUBLIC_WHIP_BASE}/studio/<room>/<stream key>` instead of the ingress address.
+  When OBS connects with a box ready, the API opens a leg on the box and OBS talks
+  to `/whip/studio/s/<token>`; without one the API hands the offer to the ingress
+  and OBS talks to the ingress directly, as before. The leg ends when the room's
+  ingress is gone or has not published for 90 s, when the ingress is deleted or
+  rebuilt, or when OBS reconnects. Room metadata `gpuRelay` lets a restarted API
+  pick the leg up again. A user on `GPU_RELAY_USERS` may add the OBS source
+  without Pro, for testing.
+- Two failures on one box (a stream through it that never publishes, or the box
+  out of reach when a stream starts) and it is destroyed; the next start or OBS
+  connect rents another. A stream that publishes through it clears the count.
+- `GET /gpu-relay/status` shows the streamer their box: `off`, `idle`, `starting`,
+  `ready`, `live` or `failed`, with the GPU, the rough location and the encoder.
+  Costs are never shown.
+- Offers are single GPUs from verified hosts, cheapest first with the host's
+  bandwidth charges included, up to `GPU_RELAY_MAX_USD_HOUR`. A box that does not
+  boot within `GPU_RELAY_BOOT_TIMEOUT_MIN`, cannot be reached from the API, or
+  answers from farther than `GPU_RELAY_MAX_RTT_MS` is destroyed and another machine
+  is tried (4 tries; a failed machine is skipped for 24 hours). Hosts' country
+  labels are often wrong, so offers are pinged before renting when
+  `GPU_RELAY_MAX_RTT_MS` is set.
+- A box nobody streams through is destroyed after `GPU_RELAY_IDLE_MIN`, and
+  after `GPU_RELAY_MAX_HOURS` in any case; a box carrying a stream is never cut
+  off. A ready box that its host stops, or that stops answering while idle, is
+  destroyed. Boxes carry the label `<GPU_RELAY_LABEL>:<node id>`; at start and
+  every 10 minutes the server destroys labelled boxes it has no record of, and it
+  never drops the record of a box vast has not yet destroyed.
+- Money guards: at most `GPU_RELAY_MAX_BOXES` boxes at once, no new box once the
+  boxes of the last 24 hours cost `GPU_RELAY_MAX_USD_DAY` (estimated from each
+  box's hourly price and run time, kept in `gpu-relay-rents`), and at most
+  `GPU_RELAY_MAX_RENTS_PER_DAY` boxes per streamer a day, replacements included.
+  A streamer who hits one goes straight to the ingress (status `failed`, error
+  `busy`, `budget` or `daily_limit`). Each destroyed box is logged with its
+  estimated cost.
+- The box also watches itself (`server/gpu-relay-node/watchdog.sh`, started
+  before its setup). Every minute it calls `POST /gpu-relay/node/heartbeat`. It
+  destroys itself with the key vast gives each instance (a key that can only
+  start, stop or destroy that one instance) in two cases. The first is when the
+  API answers `keep: false`: the API has no record of the node, is ending it,
+  sees an earlier box of the node, or has the relay off. The second is when the
+  API has not answered `keep: true` for 15 minutes, or 2 hours while a stream
+  runs through the box. A box that cannot fetch its setup within 15 minutes
+  destroys itself too. So a box never keeps running, and costing money, after
+  the API that rented it is gone. A proxy's error page counts as no answer,
+  never as a go.
+- The box fetches its setup from this API (`/gpu-relay/node/*`, pinned and
+  checksummed downloads) and reports ready with a token only it has. Its ffmpeg
+  publishes back through `/whip/_relay/<rid>`; the LiveKit stream key never leaves
+  the server. On hosts with several GPUs the NVIDIA encoder refuses to start inside
+  a container; the box builds and preloads `server/gpu-relay-node/nvenc_onegpu.c`,
+  which hides the GPUs it cannot see.
+
 ## Pro and quotas
 
 Pro = `premium: true` on the account's row in `embed-users` (set by the 3Speak
@@ -640,6 +711,20 @@ value). Required ones have no default.
 | `HLS_VIDEO_BITRATE` | `2000` kbps | HLS rendition bitrate. |
 | `CAPTIONS_ENABLED` | `false` | Live caption slots. |
 | `CAPTIONS_MAX_STREAMS`, `CAPTIONS_SLOT_TTL_SEC` | `3`, `90` | Caption slots at once; slot lifetime without renewal. |
+| `GPU_RELAY_MODE` | `off` | GPU relay for OBS streams: `off`, `allowlist` (only `GPU_RELAY_USERS`) or `pro` (every Pro account plus the list). Also off without `VAST_API_KEY`. |
+| `GPU_RELAY_USERS` | empty | Comma list of accounts that get the relay. In `allowlist` mode they may also use OBS without Pro (for testing). |
+| `VAST_API_KEY` | empty | vast.ai API key. Server-only secret. |
+| `GPU_RELAY_MAX_USD_HOUR` | `0.3` | Most a box may cost per hour, bandwidth for the stream included. |
+| `GPU_RELAY_IDLE_MIN`, `GPU_RELAY_MAX_HOURS` | `10`, `6` | Destroy a box nobody streams through after this many minutes; and after this many hours in any case (never during a stream). |
+| `GPU_RELAY_MAX_BOXES` | `3` | Boxes rented at once, all streamers together. |
+| `GPU_RELAY_MAX_USD_DAY` | `5` | No new box once the last 24 hours of boxes cost this much (estimate, USD). |
+| `GPU_RELAY_MAX_RENTS_PER_DAY` | `12` | Boxes one streamer may rent in 24 hours, replacements included. |
+| `GPU_RELAY_BOOT_TIMEOUT_MIN` | `6` | A box not ready by then is dropped and another machine tried. |
+| `GPU_RELAY_COUNTRIES` | empty | Comma list of ISO country codes for offers; empty = anywhere. |
+| `GPU_RELAY_MAX_RTT_MS` | `0` | Round trip from the API to a box; offers and booted boxes farther away are skipped. `0` = no limit. |
+| `GPU_RELAY_VIDEO_KBPS` | `6000` | Video bitrate the box sends on. |
+| `GPU_RELAY_PUBLIC_BASE` | empty (`PUBLIC_WHIP_BASE` without `/whip`) | Base URL the boxes reach this API on. |
+| `GPU_RELAY_LABEL` | `hangouts-relay` | Label prefix of this server's boxes (3 to 32 of `a-z 0-9 -`). Give each server its own when several share one vast.ai account. |
 | `POINTS_API_URL`, `POINTS_INTERNAL_SECRET` | | 3Speak Points are the checker's: its base URL and the shared secret (header `x-points-internal`) for its `/points/internal/*` routes, the proxied points routes, and the checker's calls to `/points-live/*` here. Either empty: earnings wait in `points-earn-outbox`, spends answer 503. |
 | `MEMBERSHIPS_API_URL` | | The checker that answers `/memberships/*` (member looks in chat, members-only chat and polls, new-member alerts). Empty: off. |
 
@@ -671,6 +756,8 @@ All in the database named by `MONGODB_URI`. The server creates its indexes on fi
 | `points-earn-outbox` | Live earnings (watch, chat, stream, raid, battle, boost minutes and the live awards) waiting for the checker; a row goes as soon as the checker answered for it. The points themselves are the checker's. | 7 days |
 | `points-live-waiting` | Points boosts and stakes whose burn waits for Magi, so their room effect still plays after a restart. | 1 day |
 | `raid-settings` | "Accept raids" opt-out per host. | none |
+| `gpu-relay-nodes` | GPU relay boxes (owner, phase, instance, address, encoder; the box's password encrypted, its token only as a hash). Removed when the box is destroyed. | none |
+| `gpu-relay-rents` | One row per rented box (instance, node, owner, price per hour, start, end), for the relay's money guards. | two days after the box ended |
 | `stream-highlights` | Highlight moments per room. | 30 days |
 | `stream-clips` | Kept clips (file on disk). | `CLIP_KEEP_HOURS` |
 | `hangouts-events` | Scheduled events. | none |

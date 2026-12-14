@@ -202,6 +202,8 @@ describe('endpoint request shapes', () => {
     ['startWhipIngress transcodes by default', (c) => c.startWhipIngress('r'), 'POST', '/rooms/r/ingress', { transcode: true }],
     ['startWhipIngress can skip transcoding', (c) => c.startWhipIngress('r', { transcode: false }), 'POST', '/rooms/r/ingress', { transcode: false }],
     ['stopWhipIngress', (c) => c.stopWhipIngress('r'), 'DELETE', '/rooms/r/ingress', undefined],
+    ['getGpuRelayStatus', (c) => c.getGpuRelayStatus(), 'GET', '/gpu-relay/status', undefined],
+    ['warmGpuRelay', (c) => c.warmGpuRelay(), 'POST', '/gpu-relay/warm', {}],
     ['listEvents without filters', (c) => c.listEvents(), 'GET', '/events', undefined],
     ['listEvents with filters', (c) => c.listEvents({ status: 'live', host: 'alice', limit: 5 }), 'GET', '/events?status=live&host=alice&limit=5', undefined],
     ['createEvent', (c) => c.createEvent({ title: 'E', scheduledAt: '2030-01-01T00:00:00Z' } as never), 'POST', '/events', { title: 'E', scheduledAt: '2030-01-01T00:00:00Z' }],

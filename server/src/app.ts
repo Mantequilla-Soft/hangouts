@@ -16,6 +16,7 @@ import { gameRoutes } from './routes/games.js';
 import { premiumRoutes } from './routes/premium.js';
 import { templateRoutes } from './routes/templates.js';
 import { whipRoutes } from './routes/whip.js';
+import { gpuRelayRoutes } from './routes/gpuRelay.js';
 import { highlightRoutes } from './routes/highlights.js';
 import { dvrRewindRoutes } from './routes/dvrRewind.js';
 import { podcastRoutes } from './routes/podcast.js';
@@ -29,6 +30,7 @@ import { battleRoutes } from './routes/battles.js';
 import { captionRoutes } from './routes/captions.js';
 import { studioToolRoutes } from './routes/studioTools.js';
 import { seedWordCollections } from './lib/seed-word-collections.js';
+import { logRequest } from './lib/logRedact.js';
 import './games/index.js';
 
 export interface BuildAppOptions {
@@ -48,7 +50,11 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
   // guest bans ALL of them via 127.0.0.1) and collapses per-IP rate limits into
   // a single global bucket. Trusting only the loopback proxy means XFF spoofed
   // by a real client is ignored (nginx appends the true peer to the right).
-  const server = Fastify({ logger: opts.logger ?? true, trustProxy: '127.0.0.1' });
+  // The request log masks credentials in paths (lib/logRedact.ts).
+  const server = Fastify({
+    logger: (opts.logger ?? true) ? { serializers: { req: logRequest } } : false,
+    trustProxy: '127.0.0.1',
+  });
   if (opts.onRoute) server.addHook('onRoute', opts.onRoute);
 
   await server.register(cors, { origin: true });
@@ -67,6 +73,7 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
   await server.register(premiumRoutes);
   await server.register(templateRoutes);
   await server.register(whipRoutes);
+  await server.register(gpuRelayRoutes);
   // Highlight clips (H13), rewind (H14), record as podcast (H23).
   await server.register(highlightRoutes);
   await server.register(dvrRewindRoutes);

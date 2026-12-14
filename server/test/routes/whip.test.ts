@@ -36,6 +36,13 @@ vi.mock('../../src/lib/headlessStreams.js', () => ({
   headlessViewerIdentity: (h: string) => `${h}~watch`,
 }));
 
+vi.mock('../../src/lib/studioObsRelay.js', async (orig) => ({
+  ...(await orig<typeof import('../../src/lib/studioObsRelay.js')>()),
+  studioObsPublish: vi.fn(),
+  studioObsPatch: vi.fn(),
+  studioObsStop: vi.fn(),
+}));
+
 const SDP = 'v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\n';
 let app: FastifyInstance;
 let ipN = 0;
@@ -228,5 +235,102 @@ describe('WHIP session URL', () => {
       headers: { 'content-type': 'application/trickle-ice-sdpfrag' }, payload: 'a=x\r\n',
     });
     expect(res.statusCode).toBe(404);
+  });
+});
+
+describe('GPU relay on the WHIP routes', () => {
+  async function withRelay<T>(fn: () => Promise<T>): Promise<T> {
+    const { config } = await import('../../src/config.js');
+    const saved = { m: config.GPU_RELAY_MODE, k: config.VAST_API_KEY, u: config.GPU_RELAY_USERS };
+    Object.assign(config, { GPU_RELAY_MODE: 'allowlist', VAST_API_KEY: 'k', GPU_RELAY_USERS: new Set(['alice']) });
+    try { return await fn(); } finally {
+      Object.assign(config, { GPU_RELAY_MODE: saved.m, VAST_API_KEY: saved.k, GPU_RELAY_USERS: saved.u });
+    }
+  }
+
+  it('lets a relay test account stream from OBS without Pro while the relay is on, and only then', async () => {
+    const users = await import('../../src/lib/users.js');
+    vi.mocked(users.getUserStatus).mockResolvedValue({ banned: false, premium: false });
+    expect((await connect('/whip/alice/morning-show')).statusCode).toBe(403);
+    const res = await withRelay(() => connect('/whip/alice/morning-show'));
+    expect(res.statusCode).toBe(201);
+  });
+
+  it('the relay route wants a well-formed id, an SDP body and the node token', async () => {
+    const post = (rid: string, headers: Record<string, string>) => app.inject({
+      method: 'POST', url: `/whip/_relay/${rid}`, headers, payload: SDP, remoteAddress: ip,
+    });
+    const rid = 'A'.repeat(24);
+    expect((await post('short', { 'content-type': 'application/sdp', authorization: 'Bearer t' })).statusCode).toBe(404);
+    expect((await post(rid, { 'content-type': 'text/plain', authorization: 'Bearer t' })).statusCode).toBe(415);
+    expect((await post(rid, { 'content-type': 'application/sdp' })).statusCode).toBe(401);
+    // Unknown leg (lib/gpuRelay.ts relayPublish).
+    expect((await post(rid, { 'content-type': 'application/sdp', authorization: 'Bearer t' })).statusCode).toBe(404);
+    const del = await app.inject({ method: 'DELETE', url: `/whip/_relay/${rid}`, headers: { authorization: 'Bearer t' }, remoteAddress: ip });
+    expect(del.statusCode).toBe(404);
+  });
+
+  it('`_relay` is never taken for an account name', async () => {
+    const hs = await import('../../src/lib/headlessStreams.js');
+    vi.mocked(hs.startHeadlessStream).mockClear();
+    const res = await connect('/whip/_relay/morning-show');
+    expect(res.statusCode).toBe(404);
+    expect(hs.startHeadlessStream).not.toHaveBeenCalled();
+  });
+});
+
+describe('the studio\'s OBS address (GPU relay, lib/studioObsRelay.ts)', () => {
+  const ROOM = 'alice-abc1234';
+  const KEY = 'StreamKey123';
+  const post = (path: string, type = 'application/sdp') => app.inject({
+    method: 'POST', url: path, headers: { 'content-type': type }, payload: SDP, remoteAddress: ip,
+  });
+
+  it('hands the offer on and answers with the Location it was given; no Bearer needed', async () => {
+    const studio = await import('../../src/lib/studioObsRelay.js');
+    vi.mocked(studio.studioObsPublish).mockResolvedValueOnce({
+      ok: true, status: 201, answer: 'v=0\r\nanswer\r\n', relayed: true,
+      headers: { etag: '"n1"', 'content-type': 'application/sdp' }, location: 'https://api.example/whip/studio/s/' + 'T'.repeat(24),
+    });
+    const res = await post(`/whip/studio/${ROOM}/${KEY}`);
+    expect(res.statusCode).toBe(201);
+    expect(res.headers.location).toBe('https://api.example/whip/studio/s/' + 'T'.repeat(24));
+    expect(res.headers.etag).toBe('"n1"');
+    expect(res.headers['content-type']).toMatch(/application\/sdp/);
+    expect(res.body).toBe('v=0\r\nanswer\r\n');
+    expect(studio.studioObsPublish).toHaveBeenCalledWith(ROOM, KEY, SDP);
+  });
+
+  it('415s a non-SDP body, 404s a malformed address before any lookup, passes refusals on as text', async () => {
+    const studio = await import('../../src/lib/studioObsRelay.js');
+    vi.mocked(studio.studioObsPublish).mockClear();
+    expect((await post(`/whip/studio/${ROOM}/${KEY}`, 'text/plain')).statusCode).toBe(415);
+    expect((await post(`/whip/studio/${ROOM}/short`)).statusCode).toBe(404);
+    expect((await post(`/whip/studio/A!/${KEY}`)).statusCode).toBe(404);
+    expect(studio.studioObsPublish).not.toHaveBeenCalled();
+    vi.mocked(studio.studioObsPublish).mockResolvedValueOnce({ ok: false, status: 404, message: 'No such stream address. Copy the current one from the studio.' });
+    const res = await post(`/whip/studio/${ROOM}/${KEY}`);
+    expect(res.statusCode).toBe(404);
+    expect(res.body).toMatch(/Copy the current one/);
+  });
+
+  it('PATCH and DELETE on the session address', async () => {
+    const studio = await import('../../src/lib/studioObsRelay.js');
+    const tok = 'S'.repeat(24);
+    vi.mocked(studio.studioObsPatch).mockResolvedValueOnce({ status: 204, body: '', headers: { etag: '"n2"' } });
+    const patch = await app.inject({
+      method: 'PATCH', url: `/whip/studio/s/${tok}`, payload: 'a=ice-ufrag:x',
+      headers: { 'content-type': 'application/trickle-ice-sdpfrag', 'if-match': '"n1"' }, remoteAddress: ip,
+    });
+    expect(patch.statusCode).toBe(204);
+    expect(patch.headers.etag).toBe('"n2"');
+    expect(studio.studioObsPatch).toHaveBeenCalledWith(tok, 'a=ice-ufrag:x', 'application/trickle-ice-sdpfrag', '"n1"');
+    vi.mocked(studio.studioObsPatch).mockResolvedValueOnce(null);
+    expect((await app.inject({ method: 'PATCH', url: `/whip/studio/s/${tok}`, payload: 'x', headers: { 'content-type': 'application/sdp' }, remoteAddress: ip })).statusCode).toBe(404);
+    vi.mocked(studio.studioObsStop).mockResolvedValueOnce(true);
+    expect((await app.inject({ method: 'DELETE', url: `/whip/studio/s/${tok}`, remoteAddress: ip })).statusCode).toBe(200);
+    vi.mocked(studio.studioObsStop).mockResolvedValueOnce(false);
+    expect((await app.inject({ method: 'DELETE', url: `/whip/studio/s/${tok}`, remoteAddress: ip })).statusCode).toBe(404);
+    expect((await app.inject({ method: 'DELETE', url: '/whip/studio/s/short', remoteAddress: ip })).statusCode).toBe(404);
   });
 });

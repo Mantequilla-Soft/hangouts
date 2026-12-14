@@ -27,6 +27,13 @@ vi.mock('livekit-server-sdk', async (importOriginal) => {
   return { ...orig, IngressClient: FakeIngressClient };
 });
 
+// The studio OBS relay's own behaviour is tested in lib/studioObsRelay.test.ts;
+// here only that removing or replacing the OBS ingress ends its relay leg.
+vi.mock('../../src/lib/studioObsRelay.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/lib/studioObsRelay.js')>()),
+  closeStudioRelay: vi.fn(async () => {}),
+}));
+
 vi.mock('../../src/lib/livekit.js', () => ({
   roomService: {
     listRooms: vi.fn(async (names?: string[]) => [...lk.rooms.values()]
@@ -383,6 +390,8 @@ describe('POST /rooms/:name/ingress (OBS in the studio)', () => {
     expect(res.json()).toMatchObject({ ingressId: 'IN_old', streamKey: 'oldkey' });
     expect(ingress.createIngress).not.toHaveBeenCalled();
     expect(ingress.deleteIngress).not.toHaveBeenCalled();
+    const { closeStudioRelay } = await import('../../src/lib/studioObsRelay.js');
+    expect(closeStudioRelay).not.toHaveBeenCalled();
   });
 
   it('rebuilds an existing ingress that is in the wrong mode, even if deleting it fails', async () => {
@@ -395,6 +404,8 @@ describe('POST /rooms/:name/ingress (OBS in the studio)', () => {
     expect(res.json()).toMatchObject({ ingressId: 'IN_new' });
     expect(ingress.deleteIngress).toHaveBeenCalledWith('IN_old');
     expect(ingress.createIngress).toHaveBeenCalledTimes(1);
+    const { closeStudioRelay } = await import('../../src/lib/studioObsRelay.js');
+    expect(closeStudioRelay).toHaveBeenCalledWith(ROOM);
   });
 
   it('answers 503 when LiveKit ingress fails', async () => {
@@ -411,6 +422,78 @@ describe('POST /rooms/:name/ingress (OBS in the studio)', () => {
     expect((await req('POST', '/ingress', 'bob', {})).statusCode).toBe(403);
     expect(ingress.listIngress).not.toHaveBeenCalled();
   });
+
+  describe('with the GPU relay on (lib/studioObsRelay.ts)', () => {
+    async function withRelay<T>(mode: 'allowlist' | 'pro', fn: () => Promise<T>): Promise<T> {
+      const { config } = await import('../../src/config.js');
+      const saved = { m: config.GPU_RELAY_MODE, k: config.VAST_API_KEY, u: config.GPU_RELAY_USERS, b: config.PUBLIC_WHIP_BASE };
+      Object.assign(config, {
+        GPU_RELAY_MODE: mode, VAST_API_KEY: 'k', GPU_RELAY_USERS: new Set(['alice']), PUBLIC_WHIP_BASE: 'https://api.example/whip',
+      });
+      try { return await fn(); } finally {
+        Object.assign(config, { GPU_RELAY_MODE: saved.m, VAST_API_KEY: saved.k, GPU_RELAY_USERS: saved.u, PUBLIC_WHIP_BASE: saved.b });
+      }
+    }
+
+    it('hands an eligible host our address, which carries the same stream key', async () => {
+      setRoom({ mode: 'standalone' });
+      const res = await withRelay('allowlist', () => req('POST', '/ingress', 'alice', {}));
+      expect(res.statusCode).toBe(200);
+      expect(res.json().whipUrl).toBe(`https://api.example/whip/studio/${ROOM}/newkey`);
+    });
+
+    it('keeps the ingress address for a host the relay is not on for', async () => {
+      const { config } = await import('../../src/config.js');
+      setRoom({ mode: 'standalone' });
+      const res = await withRelay('allowlist', async () => {
+        config.GPU_RELAY_USERS = new Set(['someone-else']);
+        return req('POST', '/ingress', 'alice', {});
+      });
+      expect(res.json().whipUrl).toBe(`${config.INGRESS_WHIP_URL}/newkey`);
+    });
+
+    it('in pro mode every Pro host gets our address', async () => {
+      const { config } = await import('../../src/config.js');
+      setRoom({ mode: 'standalone' });
+      const res = await withRelay('pro', async () => {
+        config.GPU_RELAY_USERS = new Set();
+        return req('POST', '/ingress', 'alice', {});
+      });
+      expect(res.json().whipUrl).toMatch(/\/whip\/studio\/alice-hc\/newkey$/);
+    });
+
+    it('lets a relay test account use OBS without Pro while the relay is on, and only then', async () => {
+      const users = await import('../../src/lib/users.js');
+      vi.mocked(users.getUserStatus).mockResolvedValue({ banned: false, premium: false });
+      setRoom({ mode: 'standalone' });
+      expect((await req('POST', '/ingress', 'alice', {})).statusCode).toBe(403);
+      const res = await withRelay('allowlist', () => req('POST', '/ingress', 'alice', {}));
+      expect(res.statusCode).toBe(200);
+      expect(res.json().whipUrl).toMatch(/\/whip\/studio\//);
+    });
+
+    it('the phone source never goes through the relay', async () => {
+      setRoom({ mode: 'standalone' });
+      ingress.listIngress.mockResolvedValue([]);
+      ingress.createIngress.mockResolvedValue({ ingressId: 'IN_phone', streamKey: 'phonekey' });
+      const { config } = await import('../../src/config.js');
+      const res = await withRelay('allowlist', () => req('POST', '/ingress', 'alice', { source: 'phone' }));
+      expect(res.json().whipUrl).toBe(`${config.INGRESS_WHIP_URL}/phonekey`);
+    });
+
+    it('the phone taking over from OBS ends the OBS stream\'s relay leg', async () => {
+      setRoom({ mode: 'standalone' });
+      ingress.listIngress.mockResolvedValue([
+        { ingressId: 'IN_obs', streamKey: 'obskey', name: `obs-${ROOM}-vp8`, participantIdentity: `obs-ingress-${ROOM}` },
+      ]);
+      ingress.createIngress.mockResolvedValue({ ingressId: 'IN_phone', streamKey: 'phonekey' });
+      const { closeStudioRelay } = await import('../../src/lib/studioObsRelay.js');
+      const res = await withRelay('allowlist', () => req('POST', '/ingress', 'alice', { source: 'phone' }));
+      expect(res.statusCode).toBe(200);
+      expect(ingress.deleteIngress).toHaveBeenCalledWith('IN_obs');
+      expect(closeStudioRelay).toHaveBeenCalledWith(ROOM);
+    });
+  });
 });
 
 describe('DELETE /rooms/:name/ingress', () => {
@@ -425,6 +508,8 @@ describe('DELETE /rooms/:name/ingress', () => {
     expect(res.json()).toEqual({ ok: true });
     expect(ingress.deleteIngress).toHaveBeenCalledTimes(1);
     expect(ingress.deleteIngress).toHaveBeenCalledWith('IN_a');
+    const { closeStudioRelay } = await import('../../src/lib/studioObsRelay.js');
+    expect(closeStudioRelay).toHaveBeenCalledWith(ROOM);
   });
 
   it('answers 503 when LiveKit ingress fails', async () => {
