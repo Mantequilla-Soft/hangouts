@@ -253,6 +253,8 @@ export function maxRttFor(region: PoolRegion): number {
 /** The streamer's region from their address; unknown or not rented in: the default. */
 export function streamerRegion(ip?: string | null): PoolRegion {
   if (!regionsOn()) return 'any';
+  // One region: everyone goes there, no address lists needed (none downloaded).
+  if (config.GPU_RELAY_REGIONS.length === 1) return defaultRegion();
   const r = ip ? regionOfAddress(ip) : null;
   return r && config.GPU_RELAY_REGIONS.some((x) => x.region === r) ? r : defaultRegion();
 }

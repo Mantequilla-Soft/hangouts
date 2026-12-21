@@ -51,7 +51,7 @@ vi.mock('../../src/lib/users.js', () => ({
 import * as gr from '../../src/lib/gpuRelay.js';
 import * as vast from '../../src/lib/vastClient.js';
 import { config } from '../../src/config.js';
-import { _setRegionTableForTests, parseDelegations } from '../../src/lib/relayRegions.js';
+import { _setRegionTableForTests, _setRegionFetchForTests, parseDelegations } from '../../src/lib/relayRegions.js';
 
 const saved = { ...config };
 const fetchMock = vi.fn();
@@ -877,6 +877,25 @@ describe('regions', () => {
     expect(gr.streamerRegion('198.51.100.1')).toBe('us');
     Object.assign(config, { GPU_RELAY_REGIONS: [] });
     expect(gr.streamerRegion('198.51.100.1')).toBe('any');
+  });
+
+  it('one region: every streamer goes there, and the address lists are never downloaded', async () => {
+    _setRegionTableForTests(null);
+    const registry = vi.fn();
+    _setRegionFetchForTests(registry as unknown as typeof fetch, '/nonexistent/relay-regions.json');
+    try {
+      Object.assign(config, { GPU_RELAY_REGIONS: [{ region: 'us', maxRttMs: 0 }] });
+      expect(gr.streamerRegion('203.0.113.9')).toBe('us');
+      expect(gr.streamerRegion('192.0.2.9')).toBe('us');
+      expect(gr.streamerRegion(undefined)).toBe('us');
+      await gr.warmRelay('badadib', '203.0.113.9');
+      await gr._settleForTests();
+      expect(gr._nodesForTests()[0].region).toBe('us');
+      expect(fake.created[0].offerId).toBe(2);
+      expect(registry).not.toHaveBeenCalled();
+    } finally {
+      _setRegionFetchForTests(null);
+    }
   });
 
   it('streamers share only boxes in their own region', async () => {

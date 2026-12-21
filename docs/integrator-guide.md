@@ -575,7 +575,8 @@ talks WHIP to `${PUBLIC_WHIP_BASE}/<owner>/<slug>`.
   connect), looked up in the regional internet registries' public delegation
   files, which the API downloads weekly (nothing about the streamer is sent
   anywhere). The Americas are `us`, Asia and Oceania `asia`, everything else
-  `eu`; an unknown address gets the first region listed. No boxes in China.
+  `eu`; an unknown address gets the first region listed. With a single region
+  every streamer goes there and the lists are not downloaded. No boxes in China.
   Within the pinged offers, 100 ms of round trip weighs like USD 0.03 an hour.
 - Home machines (`GPU_RELAY_HOMES`, e.g. `eu:2,us:2,asia:1`): on a few good
   machines per region the API keeps a small vast volume (`GPU_RELAY_HOME_GB`)
