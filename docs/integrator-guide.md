@@ -617,6 +617,14 @@ talks WHIP to `${PUBLIC_WHIP_BASE}/<owner>/<slug>`.
   whose first run fails within seconds gets one quality from then on. The
   lowest quality is 720p (about 3 Mbit/s with sound), for WebRTC and HLS
   viewers alike: there is nothing lower to fall back to.
+- The box runs on a stranger's machine, so its uploads are checked before they
+  are kept or served: a playlist may only name the stream's own files (no
+  addresses, keys or extra renditions, so a player never fetches from another
+  site), a segment must be MPEG-TS and at most three times 2 s of the best
+  quality (at least 4 MB), each stream may upload about three times what its
+  qualities carry (saved up for a minute; more gets 429), and nothing is taken
+  while the disk under `/tmp/livekit-recordings` has less than 2 GB or 2% free
+  (507). HLS responses carry `X-Content-Type-Options: nosniff`.
 - One quality only for the studio's OBS source (the studio re-encodes it into
   its canvas) and for a stream whose ingress re-encodes (`OBS_PASSTHROUGH`
   off): LiveKit's ingress takes simulcast only when it forwards. The API asks

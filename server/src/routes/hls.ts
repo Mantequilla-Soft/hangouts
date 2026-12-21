@@ -44,6 +44,7 @@ export const hlsRoutes: FastifyPluginAsync = async (fastify) => {
       return reply
         .header('Content-Type', 'application/vnd.apple.mpegurl')
         .header('Cache-Control', 'public, max-age=1')
+        .header('X-Content-Type-Options', 'nosniff')
         .send(body);
     }
 
@@ -53,6 +54,7 @@ export const hlsRoutes: FastifyPluginAsync = async (fastify) => {
     return reply
       .header('Content-Type', 'video/mp2t')
       .header('Content-Length', String(s.size))
+      .header('X-Content-Type-Options', 'nosniff')
       .header('Cache-Control', 'public, max-age=86400, immutable')
       .send(createReadStream(p));
   });

@@ -1,10 +1,11 @@
 import { spawn } from 'node:child_process';
 import { createReadStream } from 'node:fs';
-import { mkdir, writeFile, rename, readdir, stat, unlink, rm, link, appendFile } from 'node:fs/promises';
+import { mkdir, writeFile, rename, readdir, stat, statfs, unlink, rm, link, appendFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import type { Writable } from 'node:stream';
 import { relayLegForFeed } from './gpuRelay.js';
+import { config } from '../config.js';
 
 /**
  * The GPU relay box's HLS files (gpu-relay-node/transcode.sh, relay-sender).
@@ -22,6 +23,12 @@ import { relayLegForFeed } from './gpuRelay.js';
  *    into one MP4 at the end without re-encoding.
  * Only template (headless OBS) streams: a studio's OBS source is not what the
  * viewers watch, so its box is told no (404) and stops uploading.
+ *
+ * The box runs on a stranger's machine, so what it uploads is checked before
+ * it is kept or served: playlists may only name this stream's own files (a
+ * player never fetches from anywhere else), segments must be MPEG-TS, each
+ * stream may upload about three times what its qualities carry, and nothing
+ * is taken while the disk is nearly full.
  *
  * A stream that records from the box but goes on without its files (the box
  * died, OBS came back direct) gets this server's own recording for the rest
@@ -42,12 +49,82 @@ const FEED_GONE_MS = 5 * 60_000;
 const SWEEP_MS = 15_000;
 /** Segments named in the newest playlist, remembered for a rewind or replay that starts now. */
 const RECENT = 8;
-const MAX_SEGMENT_BYTES = 16 * 1024 * 1024;
 const MAX_PLAYLIST_BYTES = 64 * 1024;
+/** The box's playlists hold six segments of 2 s. */
+const SEGMENT_SEC = 2;
+/** Bytes a second the box's files carry at most: best quality, 720p (45%), 360p (13%), audio per quality. */
+const feedBytesPerSec = () => ((config.GPU_RELAY_VIDEO_KBPS * 1.6 + 3 * 160) * 1000) / 8;
+/** One segment: three times what 2 s of the best quality carry (at least 4 MB, at most 16 MB). */
+const maxSegmentBytes = () => Math.min(16 * 1024 * 1024, Math.max(4 * 1024 * 1024, Math.round(((config.GPU_RELAY_VIDEO_KBPS * 1000) / 8) * SEGMENT_SEC * 3)));
+/** Per stream: three times its bytes a second, saved up for at most a minute. */
+const BUDGET_SEC = 60;
+const BUDGET_FACTOR = 3;
+/** No uploads while the disk has less free than this, or less than 2% of it. */
+const MIN_FREE_BYTES = 2 * 1024 ** 3;
+const DISK_CHECK_MS = 5_000;
 
 /** What a box may upload: the playlists, and segments `<8 hex run prefix>_<quality>_<number>.ts`. */
 export const FEED_FILE_RE = /^(master\.m3u8|v[0-2]\.m3u8|[0-9a-f]{8}_[0-2]_\d{5,9}\.ts)$/;
 const BEST_SEGMENT_RE = /^[0-9a-f]{8}_0_\d{5,9}\.ts$/;
+
+/** The tags ffmpeg's HLS muxer writes; any other (keys, maps, extra renditions, sessions) is refused. */
+const MEDIA_TAGS = new Set(['#EXTM3U', '#EXT-X-VERSION', '#EXT-X-TARGETDURATION', '#EXT-X-MEDIA-SEQUENCE', '#EXT-X-DISCONTINUITY-SEQUENCE',
+  '#EXT-X-INDEPENDENT-SEGMENTS', '#EXT-X-PLAYLIST-TYPE', '#EXTINF', '#EXT-X-DISCONTINUITY', '#EXT-X-ENDLIST']);
+const MASTER_TAGS = new Set(['#EXTM3U', '#EXT-X-VERSION', '#EXT-X-INDEPENDENT-SEGMENTS', '#EXT-X-STREAM-INF']);
+
+/**
+ * A playlist from the box, as HLS players get it: plain text, only the tags
+ * above, and every address one of this stream's own files (the master names
+ * v0.m3u8 to v2.m3u8, a quality's playlist its own segments). Anything else
+ * could send viewers' players to another site.
+ */
+export function feedPlaylistOk(file: string, text: string): boolean {
+  if (!/^[\x20-\x7e\t\r\n]*$/.test(text)) return false;
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines[0] !== '#EXTM3U') return false;
+  const master = file === 'master.m3u8';
+  const tags = master ? MASTER_TAGS : MEDIA_TAGS;
+  const uri = master ? /^v[0-2]\.m3u8$/ : new RegExp(`^[0-9a-f]{8}_${file.charAt(1)}_\\d{5,9}\\.ts$`);
+  for (const line of lines) {
+    if (line.startsWith('#')) {
+      if (!tags.has(line.split(':', 1)[0]) || /URI\s*=/i.test(line)) return false;
+    } else if (!uri.test(line)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** MPEG-TS: 188-byte packets, each starting with the sync byte. */
+export function looksLikeMpegTs(b: Buffer): boolean {
+  if (b.length === 0 || b.length % 188 !== 0) return false;
+  for (let i = 0; i < b.length; i += 188) if (b[i] !== 0x47) return false;
+  return true;
+}
+
+let diskOk = true;
+let diskCheckedAt = 0;
+let statfsImpl: (path: string) => Promise<{ bavail: number | bigint; bsize: number | bigint; blocks: number | bigint }> = (path) => statfs(path);
+let diskWarnedAt = 0;
+/** Room on the disk for more uploads (checked every few seconds; when it cannot be read, yes). */
+async function diskHasRoom(now: number): Promise<boolean> {
+  if (now - diskCheckedAt < DISK_CHECK_MS) return diskOk;
+  diskCheckedAt = now;
+  try {
+    await mkdir(ROOT, { recursive: true });
+    const s = await statfsImpl(ROOT);
+    const free = Number(s.bavail) * Number(s.bsize);
+    diskOk = free >= Math.max(MIN_FREE_BYTES, Number(s.blocks) * Number(s.bsize) * 0.02);
+  } catch (err) {
+    log.warn('free disk space unknown', err);
+    diskOk = true;
+  }
+  if (!diskOk && now - diskWarnedAt > 60_000) {
+    diskWarnedAt = now;
+    log.warn('disk nearly full: the boxes\' HLS files are refused');
+  }
+  return diskOk;
+}
 
 const safeName = (s: string) => s.replace(/[^A-Za-z0-9_-]/g, '_');
 
@@ -67,6 +144,10 @@ interface Feed {
   /** Best-quality segments already handed on (by name). */
   handed: Set<string>;
   recent: Seg[];
+  /** Upload budget left (bytes) and when it was last topped up. */
+  budget: number;
+  budgetAt: number;
+  overBudgetLoggedAt: number;
 }
 /** lastRun: the run prefix of the last segment (a new run of the box's ffmpeg starts new timestamps). */
 interface DvrTake { dir: string; lastRun: string | null }
@@ -82,7 +163,7 @@ const vodTakes = new Map<string, VodTake>();
 
 // ── upload ───────────────────────────────────────────────────────────────────
 
-export type FeedPut = { status: 204 } | { status: 400 | 401 | 404 | 413; message: string };
+export type FeedPut = { status: 204 } | { status: 400 | 401 | 404 | 413 | 429 | 507; message: string };
 
 /** PUT /gpu-relay/feed/:rid/:file from the box (node token). */
 export async function putFeedFile(rid: string, token: string, file: string, body: Buffer): Promise<FeedPut> {
@@ -91,20 +172,39 @@ export async function putFeedFile(rid: string, token: string, file: string, body
   if (typeof leg === 'number' || leg.kind !== 'template') return { status: 404, message: 'This stream takes no HLS files' };
   if (!FEED_FILE_RE.test(file)) return { status: 400, message: 'bad file' };
   const isList = file.endsWith('.m3u8');
-  if (body.length > (isList ? MAX_PLAYLIST_BYTES : MAX_SEGMENT_BYTES)) return { status: 413, message: 'too large' };
+  if (body.length > (isList ? MAX_PLAYLIST_BYTES : maxSegmentBytes())) return { status: 413, message: 'too large' };
+  if (isList ? !feedPlaylistOk(file, body.toString('latin1')) : !looksLikeMpegTs(body)) {
+    return { status: 400, message: isList ? 'bad playlist' : 'not MPEG-TS' };
+  }
 
   const now = Date.now();
+  if (!(await diskHasRoom(now))) return { status: 507, message: 'server disk full' };
+  const cap = feedBytesPerSec() * BUDGET_FACTOR * BUDGET_SEC;
   let feed = feeds.get(rid);
   if (!feed) {
     ensureSweeper();
     const dir = join(feedRoot(), rid);
-    feed = { rid, room: leg.roomName, dir, firstAt: now, lastAt: now, hasMaster: false, handed: new Set(), recent: [] };
+    feed = {
+      rid, room: leg.roomName, dir, firstAt: now, lastAt: now, hasMaster: false, handed: new Set(), recent: [],
+      budget: cap, budgetAt: now, overBudgetLoggedAt: 0,
+    };
     feeds.set(rid, feed);
     // The box uploads its master playlist once: after a restart of this
     // server it is only on disk.
     feed.hasMaster = await stat(join(dir, 'master.m3u8')).then(() => true, () => false);
     log.info('box sends HLS files', { room: feed.room });
   }
+  // About three times what the stream's qualities carry: more is not a stream.
+  feed.budget = Math.min(cap, feed.budget + ((now - feed.budgetAt) / 1000) * feedBytesPerSec() * BUDGET_FACTOR);
+  feed.budgetAt = now;
+  if (body.length > feed.budget) {
+    if (now - feed.overBudgetLoggedAt > 60_000) {
+      feed.overBudgetLoggedAt = now;
+      log.warn('box uploads more than its stream carries', { room: feed.room });
+    }
+    return { status: 429, message: 'over the upload budget' };
+  }
+  feed.budget -= body.length;
   await mkdir(feed.dir, { recursive: true });
   const tmp = join(feed.dir, `.${file}.${randomBytes(4).toString('hex')}.tmp`);
   await writeFile(tmp, body);
@@ -397,6 +497,13 @@ export function _resetRelayFeedForTests(root?: string): void {
   booted = true;
   if (root) ROOT = root;
   runFfmpeg = spawnFfmpeg;
+  statfsImpl = (path) => statfs(path);
+  diskOk = true; diskCheckedAt = 0; diskWarnedAt = 0;
+}
+
+export function _setDiskForTests(fn: typeof statfsImpl): void {
+  statfsImpl = fn;
+  diskCheckedAt = 0;
 }
 
 export function _setFfmpegForTests(fn: Runner | null): void {

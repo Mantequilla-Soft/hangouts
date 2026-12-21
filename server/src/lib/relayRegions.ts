@@ -1,7 +1,7 @@
-import { readFile, writeFile, rename } from 'node:fs/promises';
+import { readFile, writeFile, rename, mkdir } from 'node:fs/promises';
 import { isIP } from 'node:net';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
 
 /**
  * Parts of the world the GPU relay rents boxes in (lib/gpuRelay.ts), and which
@@ -60,7 +60,8 @@ const SOURCES = [
 ];
 const REFRESH_MS = 7 * 24 * 60 * 60_000;
 const RETRY_MS = 60 * 60_000;
-let cacheFile = join(tmpdir(), 'hangouts-relay-regions-v1.json');
+// In the service user's own cache folder, not the shared temp folder others can write to.
+let cacheFile = join(process.env.XDG_CACHE_HOME || join(homedir(), '.cache'), 'hangouts', 'relay-regions-v1.json');
 
 /**
  * Sorted, merged address ranges. IPv4 as numbers; IPv6 by its first 48 bits
@@ -191,8 +192,9 @@ async function download(): Promise<void> {
   if (t.v4.start.length < 1000) throw new Error('registry files look empty');
   table = t;
   loadedAt = Date.now();
-  const tmp = `${cacheFile}.${process.pid}`;
-  await writeFile(tmp, JSON.stringify({ at: loadedAt, table: t }));
+  await mkdir(dirname(cacheFile), { recursive: true, mode: 0o700 });
+  const tmp = `${cacheFile}.${process.pid}.${Date.now()}`;
+  await writeFile(tmp, JSON.stringify({ at: loadedAt, table: t }), { flag: 'wx', mode: 0o600 });
   await rename(tmp, cacheFile);
 }
 

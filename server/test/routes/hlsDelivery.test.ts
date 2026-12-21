@@ -282,12 +282,15 @@ describe('GET /rooms/:name/hls/:file', () => {
     expect(pl.statusCode).toBe(200);
     expect(pl.headers['content-type']).toBe('application/vnd.apple.mpegurl');
     expect(pl.headers['cache-control']).toBe('public, max-age=1');
+    expect(pl.headers['x-content-type-options']).toBe('nosniff');
     expect(pl.body).toContain('sab_00001.ts');
     const seg = await get('sab_00001.ts');
     expect(seg.statusCode).toBe(200);
     expect(seg.headers['content-type']).toBe('video/mp2t');
     expect(seg.headers['cache-control']).toBe('public, max-age=86400, immutable');
     expect(seg.rawPayload.length).toBe(188);
+    // A browser never treats a segment as anything but video.
+    expect(seg.headers['x-content-type-options']).toBe('nosniff');
     expect((await get('sab_00009.ts')).headers['cache-control']).toBe('no-store');
     expect((await get('index.m3u8')).statusCode).toBe(400);
     expect((await get('..%2Fsecret.ts')).statusCode).toBe(400);

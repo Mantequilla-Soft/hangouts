@@ -21,6 +21,7 @@ vi.mock('../../src/lib/gpuRelay.js', () => ({
 }));
 
 import * as feed from '../../src/lib/relayFeed.js';
+import { config } from '../../src/config.js';
 
 const RID = 'A'.repeat(24);
 const RID2 = 'B'.repeat(24);
@@ -29,11 +30,21 @@ let root: string;
 const playlist = (segs: Array<[string, number]>, seq = 0) =>
   `#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:${seq}\n${segs.map(([f, d]) => `#EXTINF:${d.toFixed(6)},\n${f}`).join('\n')}\n`;
 const put = (rid: string, file: string, body: string | Buffer, token = 'tok') => feed.putFeedFile(rid, token, file, Buffer.isBuffer(body) ? body : Buffer.from(body));
+/** A segment shaped like MPEG-TS (188-byte packets with the sync byte) that carries a label. */
+const fakeTs = (label: string, packets = 1) => {
+  const b = Buffer.alloc(188 * packets, 0xff);
+  for (let i = 0; i < b.length; i += 188) b[i] = 0x47;
+  b.write(label, 1, 'latin1');
+  return b;
+};
+/** What the box's ffmpeg really wrote (a 2-quality box, 2026-12-21). */
+const REAL_MASTER = '#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-STREAM-INF:BANDWIDTH=6740800,RESOLUTION=1920x1080\nv0.m3u8\n\n#EXT-X-STREAM-INF:BANDWIDTH=3110800,RESOLUTION=1280x720\nv1.m3u8\n\n';
+const REAL_V1 = '#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:37\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000000,\nd87e5807_1_00037.ts\n#EXTINF:2.000000,\nd87e5807_1_00038.ts\n#EXT-X-ENDLIST\n';
 
 /** The box's upload order for one segment of each quality, then the playlists. */
 async function sendSegment(rid: string, pfx: string, n: number, upTo: number[] = [n]) {
   const name = (v: number, k: number) => `${pfx}_${v}_${String(k).padStart(5, '0')}.ts`;
-  for (const v of [0, 1, 2]) expect(await put(rid, name(v, n), `seg ${v} ${n}`)).toEqual({ status: 204 });
+  for (const v of [0, 1, 2]) expect(await put(rid, name(v, n), fakeTs(`seg ${v} ${n}`))).toEqual({ status: 204 });
   for (const v of [0, 1, 2]) await put(rid, `v${v}.m3u8`, playlist(upTo.map((k) => [name(v, k), 2])));
 }
 
@@ -67,9 +78,88 @@ describe('upload', () => {
     }
     expect(await put(RID, '0123abcd_0_00001.ts', Buffer.alloc(17 * 1024 * 1024))).toMatchObject({ status: 413 });
     expect(await put(RID, 'v0.m3u8', Buffer.alloc(65 * 1024))).toMatchObject({ status: 413 });
-    expect(await put(RID, '0123abcd_2_00001.ts', 'ok')).toEqual({ status: 204 });
+    // Three times 2 s of the best quality (6000 kbps: 4.5 MB) is the most a segment may be.
+    expect(await put(RID, '0123abcd_0_00001.ts', fakeTs('big', Math.ceil((5 * 1024 * 1024) / 188)))).toMatchObject({ status: 413 });
+    expect(await put(RID, '0123abcd_2_00001.ts', fakeTs('ok'))).toEqual({ status: 204 });
     // Written whole (temp name, then renamed): no temp files stay.
     expect(readdirSync(join(root, 'relay', RID))).toEqual(['0123abcd_2_00001.ts']);
+  });
+
+  it('takes the playlists the box\'s ffmpeg writes', async () => {
+    expect(await put(RID, 'master.m3u8', REAL_MASTER)).toEqual({ status: 204 });
+    expect(await put(RID, 'v1.m3u8', REAL_V1)).toEqual({ status: 204 });
+    expect(await put(RID, 'v1.m3u8', REAL_V1.replace(/\n/g, '\r\n'))).toEqual({ status: 204 });
+  });
+
+  it('refuses a playlist that could send players anywhere but this stream\'s own files', async () => {
+    const seg = (f: string) => `#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.000000,\n${f}\n`;
+    const bad: Array<[string, string]> = [
+      ['v0.m3u8', seg('https://evil.example/d87e5807_0_00001.ts')],
+      ['v0.m3u8', seg('//evil.example/d87e5807_0_00001.ts')],
+      ['v0.m3u8', seg('../d87e5807_0_00001.ts')],
+      ['v0.m3u8', seg('d87e5807_1_00001.ts')], // another quality's segment
+      ['v0.m3u8', seg('d87e5807_0_00001.ts?x=1')],
+      ['v0.m3u8', `#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="https://evil.example/k"\n#EXTINF:2,\nd87e5807_0_00001.ts\n`],
+      ['v0.m3u8', `#EXTM3U\n#EXT-X-MAP:URI="https://evil.example/init.mp4"\n#EXTINF:2,\nd87e5807_0_00001.ts\n`],
+      ['v0.m3u8', `#EXTM3U\n#EXT-X-DATERANGE:ID="a",X-ASSET-URI="https://evil.example"\n`],
+      ['v0.m3u8', `#EXTINF:2,\nd87e5807_0_00001.ts\n`], // no #EXTM3U first
+      ['v0.m3u8', `#EXTM3U\n#EXTINF:2,\u0000\nd87e5807_0_00001.ts\n`],
+      ['v0.m3u8', `#EXTM3U\n#EXTINF:2,caf\u00e9\nd87e5807_0_00001.ts\n`],
+      ['master.m3u8', '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nhttps://evil.example/v0.m3u8\n'],
+      ['master.m3u8', '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv3.m3u8\n'],
+      ['master.m3u8', '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="x",URI="https://evil.example/a.m3u8"\n'],
+      ['master.m3u8', '#EXTM3U\n#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=1,URI="https://evil.example/i.m3u8"\n'],
+      ['master.m3u8', '#EXTM3U\n#EXT-X-SESSION-DATA:DATA-ID="x",URI="https://evil.example/s.json"\n'],
+      ['master.m3u8', '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,URI="https://evil.example/x"\nv0.m3u8\n'],
+    ];
+    for (const [file, text] of bad) expect(await put(RID, file, text), `${file}: ${text}`).toEqual({ status: 400, message: 'bad playlist' });
+    expect(existsSync(join(root, 'relay', RID))).toBe(false);
+  });
+
+  it('refuses a segment that is not MPEG-TS', async () => {
+    expect(await put(RID, '0123abcd_0_00001.ts', '<html><script>alert(1)</script></html>')).toEqual({ status: 400, message: 'not MPEG-TS' });
+    const torn = fakeTs('x', 3);
+    torn[188] = 0x00;
+    expect(await put(RID, '0123abcd_0_00001.ts', torn)).toMatchObject({ status: 400 });
+    expect(await put(RID, '0123abcd_0_00001.ts', Buffer.concat([fakeTs('x'), Buffer.from('tail')]))).toMatchObject({ status: 400 });
+    expect(await put(RID, '0123abcd_0_00001.ts', Buffer.alloc(0))).toMatchObject({ status: 400 });
+  });
+
+  it('a stream may upload about three times what its qualities carry, saved up for a minute', async () => {
+    const kbps = config.GPU_RELAY_VIDEO_KBPS;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-12-21T12:00:00Z'));
+      // 10 kbps: (16 + 480) kbps of files, times 3 for a minute = 11.16 MB; segments up to 4 MB.
+      config.GPU_RELAY_VIDEO_KBPS = 10;
+      const four = fakeTs('seg', Math.floor((4 * 1024 * 1024) / 188));
+      expect(await put(RID, 'aaaaaaaa_0_00001.ts', four)).toEqual({ status: 204 });
+      expect(await put(RID, 'aaaaaaaa_0_00002.ts', four)).toEqual({ status: 204 });
+      expect(await put(RID, 'aaaaaaaa_0_00003.ts', four)).toEqual({ status: 429, message: 'over the upload budget' });
+      // Another stream has its own budget.
+      expect(await put(RID2, 'aaaaaaaa_0_00003.ts', four)).toEqual({ status: 204 });
+      // The budget fills up again with time.
+      vi.setSystemTime(new Date('2026-12-21T12:00:25Z'));
+      expect(await put(RID, 'aaaaaaaa_0_00003.ts', four)).toEqual({ status: 204 });
+      expect(existsSync(join(root, 'relay', RID, 'aaaaaaaa_0_00003.ts'))).toBe(true);
+    } finally {
+      config.GPU_RELAY_VIDEO_KBPS = kbps;
+      vi.useRealTimers();
+    }
+  });
+
+  it('takes nothing while the disk is nearly full', async () => {
+    const gb = 1024 ** 3;
+    feed._setDiskForTests(async () => ({ bavail: (1.5 * gb) / 4096, bsize: 4096, blocks: (50 * gb) / 4096 }));
+    expect(await put(RID, 'master.m3u8', REAL_MASTER)).toEqual({ status: 507, message: 'server disk full' });
+    // Under 2% free on a big disk is nearly full too.
+    feed._setDiskForTests(async () => ({ bavail: (15 * gb) / 4096, bsize: 4096, blocks: (1000 * gb) / 4096 }));
+    expect(await put(RID, 'master.m3u8', REAL_MASTER)).toMatchObject({ status: 507 });
+    feed._setDiskForTests(async () => ({ bavail: BigInt((30 * gb) / 4096), bsize: 4096n, blocks: BigInt((1000 * gb) / 4096) }));
+    expect(await put(RID, 'master.m3u8', REAL_MASTER)).toEqual({ status: 204 });
+    // Free space that cannot be read does not stop the stream.
+    feed._setDiskForTests(async () => { throw new Error('EIO'); });
+    expect(await put(RID, 'master.m3u8', REAL_MASTER)).toEqual({ status: 204 });
   });
 });
 
@@ -266,7 +356,7 @@ describe('sweep', () => {
     utimesSync(join(root, 'relay', RID, 'aaaaaaaa_0_00000.ts'), old, old);
     await feed.sweepRelayFeeds();
     expect(existsSync(join(root, 'relay', RID, 'aaaaaaaa_0_00000.ts'))).toBe(false);
-    expect(readFileSync(join(dvr, 'aaaaaaaa_0_00000.ts'), 'utf8')).toBe('seg 0 0');
+    expect(readFileSync(join(dvr, 'aaaaaaaa_0_00000.ts'))).toEqual(fakeTs('seg 0 0'));
   });
 
   it('parses a playlist\'s segments and lengths', () => {

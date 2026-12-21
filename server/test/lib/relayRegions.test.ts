@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, statSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -90,7 +90,8 @@ describe('addresses', () => {
 
   it('downloads the five registries once, keeps them in a cache file, and survives a registry that is down', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'relay-regions-'));
-    const file = join(dir, 'regions.json');
+    // The cache folder is made when missing, for the service user only.
+    const file = join(dir, 'cache', 'hangouts', 'regions.json');
     try {
       const big = Array.from({ length: 1200 }, (_, i) => `arin|US|ipv4|${10 + Math.floor(i / 256)}.${i % 256}.0.0|256|20100101|allocated|x`).join('\n');
       const urls: string[] = [];
@@ -103,6 +104,9 @@ describe('addresses', () => {
       expect(regionOfAddress('10.1.0.9')).toBe('us');
       expect(regionOfAddress('203.0.113.9')).toBe('eu');
       expect(existsSync(file)).toBe(true);
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+      expect(statSync(join(dir, 'cache', 'hangouts')).mode & 0o777).toBe(0o700);
+      expect(readdirSync(join(dir, 'cache', 'hangouts'))).toEqual(['regions.json']);
       // A fresh process reads the cache file, no downloads.
       urls.length = 0;
       _setRegionFetchForTests((async () => { throw new Error('offline'); }) as typeof fetch, file);
