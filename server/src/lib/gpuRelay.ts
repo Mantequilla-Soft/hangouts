@@ -485,17 +485,27 @@ function volumePrefix(): string {
   return `${config.GPU_RELAY_LABEL.replace(/-/g, '_')}_home_`;
 }
 
-/** Our volumes are named `<label>_home_<machine id>` (vast allows letters, digits and _). */
-export function homeVolumeName(machineId: number): string {
-  return `${volumePrefix()}${machineId}`;
+/**
+ * Our volumes are named `<label>_home_<region>_<machine id>` (vast allows
+ * letters, digits and _): the name alone says whose, where and on which
+ * machine, so a volume made by hand on a chosen machine becomes a home too.
+ */
+export function homeVolumeName(machineId: number, region: PoolRegion): string {
+  return `${volumePrefix()}${region}_${machineId}`;
 }
 
-/** The machine id in one of our volume names, or null when the volume is not ours. */
-export function machineOfVolumeName(name: string | null | undefined): number | null {
+/** The region and machine in one of our volume names, or null when the volume is not ours. */
+export function parseHomeVolumeName(name: string | null | undefined): { region: Region; machineId: number } | null {
   const v = String(name ?? '');
   if (!v.startsWith(volumePrefix())) return null;
-  const id = Number(v.slice(volumePrefix().length));
-  return Number.isSafeInteger(id) && id > 0 ? id : null;
+  const m = /^(eu|us|asia)_(\d{1,12})$/.exec(v.slice(volumePrefix().length));
+  if (!m) return null;
+  const id = Number(m[2]);
+  return Number.isSafeInteger(id) && id > 0 ? { region: m[1] as Region, machineId: id } : null;
+}
+
+export function machineOfVolumeName(name: string | null | undefined): number | null {
+  return parseHomeVolumeName(name)?.machineId ?? null;
 }
 
 /** Volume storage on the offer's machine, USD per GB per month (null: no volume can be made there). */
@@ -763,7 +773,7 @@ async function rent(n: RelayNode): Promise<void> {
       volume = { attach: home.volumeId, mountPath: HOME_MOUNT };
       kind = 'attached';
     } else if (!home && homesIn(n.region).length < homeTarget(n.region) && canBeHome(o) && o.avail_vol_ask_id) {
-      volume = { create: o.avail_vol_ask_id, sizeGb: config.GPU_RELAY_HOME_GB, name: homeVolumeName(o.machine_id), mountPath: HOME_MOUNT };
+      volume = { create: o.avail_vol_ask_id, sizeGb: config.GPU_RELAY_HOME_GB, name: homeVolumeName(o.machine_id, n.region), mountPath: HOME_MOUNT };
       kind = 'created';
     }
     // Claimed before the call: a rent at the same moment leaves the volume alone.
@@ -799,7 +809,7 @@ async function rent(n: RelayNode): Promise<void> {
     await recordRent({ _id: id, nodeId: n.id, owner: n.owner, usdHour: n.usdHour, rentedAt: n.rentedAt, endedAt: null });
     if (kind === 'created') {
       await saveHome({
-        _id: o.machine_id, region: n.region, volumeId: null, name: homeVolumeName(o.machine_id),
+        _id: o.machine_id, region: n.region, volumeId: null, name: homeVolumeName(o.machine_id, n.region),
         sizeGb: config.GPU_RELAY_HOME_GB, usdGbMonth: Math.round((volumeUsdGbMonth(o) ?? 0) * 1000) / 1000,
         gpu: o.gpu_name, location: o.geolocation ?? '', createdAt: n.rentedAt, lastUsedAt: n.rentedAt, misses: 0, failures: 0,
       });
@@ -1098,12 +1108,25 @@ async function sweepHomes(now = Date.now()): Promise<void> {
       await dropHome(h);
     }
   }
+  // A volume with our name and no home: a home made by hand (or one whose
+  // record was lost) is adopted while its region wants one; else deleted.
   for (const v of vols) {
-    const m = machineOfVolumeName(nameOf(v));
-    if (m === null || known.has(v.id) || (v.instances?.length ?? 0) > 0) continue;
-    const h = homes.get(m);
+    const parsed = parseHomeVolumeName(nameOf(v));
+    if (parsed === null || known.has(v.id)) continue;
+    const h = homes.get(parsed.machineId);
     if (h && (h.volumeId === null || h.volumeId === v.id)) continue;
-    log.info('deleting a volume with our name that no home has', { volume: v.id, machine: m });
+    if (!h && homesIn(parsed.region).length < homeTarget(parsed.region)) {
+      await saveHome({
+        _id: parsed.machineId, region: parsed.region, volumeId: v.id, name: nameOf(v) ?? '',
+        sizeGb: v.disk_space ?? config.GPU_RELAY_HOME_GB, usdGbMonth: 0, gpu: '', location: '',
+        createdAt: now, lastUsedAt: now, misses: 0, failures: 0,
+      });
+      known.add(v.id);
+      log.info('adopted a volume as a home', { volume: v.id, machine: parsed.machineId, region: parsed.region });
+      continue;
+    }
+    if ((v.instances?.length ?? 0) > 0) continue;
+    log.info('deleting a volume with our name that no home has', { volume: v.id, machine: parsed.machineId });
     try { await vast.deleteVolume(v.id); } catch (err) { log.warn(`delete of volume ${v.id} failed`, err); }
   }
   const kept: Record<string, number> = {};
@@ -1638,7 +1661,7 @@ export function _homesForTests(): Home[] {
 export function _putHomeForTests(h: Partial<Home> & Pick<Home, '_id' | 'region'>): Home {
   const now = Date.now();
   const home: Home = {
-    volumeId: null, name: homeVolumeName(h._id), sizeGb: 8, usdGbMonth: 0.2, gpu: 'RTX 3060', location: '',
+    volumeId: null, name: homeVolumeName(h._id, h.region), sizeGb: 8, usdGbMonth: 0.2, gpu: 'RTX 3060', location: '',
     createdAt: now, lastUsedAt: now, misses: 0, failures: 0, ...h,
   };
   homes.set(home._id, home);

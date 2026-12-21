@@ -918,14 +918,14 @@ describe('home machines', () => {
 
   async function makeHome(): Promise<gr.RelayNode> {
     const n = await readyNode('badadib');
-    fake.volumes = [{ id: 77, machine_id: 11, label: 'hangouts_relay_home_11', instances: [n.instanceId], start_date: Date.now() / 1000 }];
+    fake.volumes = [{ id: 77, machine_id: 11, label: 'hangouts_relay_home_eu_11', instances: [n.instanceId], start_date: Date.now() / 1000 }];
     await gr._sweepForTests();
     return n;
   }
 
   it('a region short of homes makes the rented machine one: the volume comes with the box and the box is told to use it', async () => {
     const n = await makeHome();
-    expect(fake.created[0].opts.volume).toEqual({ create: 500, sizeGb: 8, name: 'hangouts_relay_home_11', mountPath: '/data' });
+    expect(fake.created[0].opts.volume).toEqual({ create: 500, sizeGb: 8, name: 'hangouts_relay_home_eu_11', mountPath: '/data' });
     expect((fake.created[0].opts.env as Record<string, string>).RELAY_CACHE_DIR).toBe('/data/relay-cache');
     expect(n.volume).toBe('created');
     expect(gr._homesForTests()).toEqual([expect.objectContaining({ _id: 11, region: 'eu', volumeId: 77, usdGbMonth: 0.2 })]);
@@ -1000,7 +1000,7 @@ describe('home machines', () => {
   it('homes are given up when they failed twice, are never free, go unused or are more than wanted; never while a box holds them', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     Object.assign(config, { GPU_RELAY_HOMES: { eu: 3 } });
-    fake.volumes = [61, 62, 63, 64].map((id) => ({ id, machine_id: id, label: `hangouts_relay_home_${id}`, instances: [] }));
+    fake.volumes = [61, 62, 63, 64].map((id) => ({ id, machine_id: id, label: `hangouts_relay_home_eu_${id}`, instances: [] }));
     gr._putHomeForTests({ _id: 61, region: 'eu', volumeId: 61, failures: 2 });
     gr._putHomeForTests({ _id: 62, region: 'eu', volumeId: 62, misses: 20 });
     gr._putHomeForTests({ _id: 63, region: 'eu', volumeId: 63, lastUsedAt: Date.now() - 15 * 24 * 3_600_000 });
@@ -1020,14 +1020,29 @@ describe('home machines', () => {
     expect(fake.deletedVolumes).not.toContain(64);
   });
 
-  it('a volume with our name that no home has is deleted; other volumes are left alone', async () => {
+  it('a volume with our name and no home is adopted while its region wants one, else deleted; other volumes are left alone', async () => {
+    Object.assign(config, {
+      GPU_RELAY_REGIONS: [{ region: 'eu', maxRttMs: 0 }, { region: 'us', maxRttMs: 0 }], GPU_RELAY_HOMES: { eu: 1, us: 1 },
+    });
     fake.volumes = [
-      { id: 90, machine_id: 5, label: 'hangouts_relay_home_5', instances: [] },
+      { id: 89, machine_id: 4, label: 'hangouts_relay_home_us_4', instances: [], disk_space: 8 },
+      { id: 90, machine_id: 5, label: 'hangouts_relay_home_eu_5', instances: [] },
+      { id: 93, machine_id: 8, label: 'hangouts_relay_home_eu_8', instances: [] },
       { id: 91, machine_id: 6, label: 'my_own_volume', instances: [] },
-      { id: 92, machine_id: 7, label: 'hangouts_relay_home_7', instances: [1] },
+      { id: 92, machine_id: 7, label: 'hangouts_relay_home_asia_7', instances: [1] },
+      { id: 94, machine_id: 9, label: 'hangouts_relay_home_9', instances: [] },
     ];
     await gr._sweepForTests();
-    expect(fake.deletedVolumes).toEqual([90]);
+    // eu wants one: the first is adopted, the second deleted; us adopts its own;
+    // asia is not rented in, but a box still holds that volume; an old-style name is not ours.
+    expect(gr._homesForTests().map((h) => [h._id, h.region, h.volumeId]).sort()).toEqual([[4, 'us', 89], [5, 'eu', 90]]);
+    expect(fake.deletedVolumes).toEqual([93]);
+    // The next rent in us goes to the adopted home.
+    fake.offers = [offer({ id: 40, machine_id: 4, geolocation: 'Texas, US' })];
+    _setRegionTableForTests(parseDelegations(['arin|US|ipv4|198.51.100.0|256|20100101|allocated|x\n']));
+    await gr.warmRelay('badadib', '198.51.100.7');
+    await gr._settleForTests();
+    expect(fake.created[0].opts.volume).toEqual({ attach: 89, mountPath: '/data' });
   });
 
   it('a home with no free GPU when we need one counts a miss; a box there that carries a stream clears its failures', async () => {
