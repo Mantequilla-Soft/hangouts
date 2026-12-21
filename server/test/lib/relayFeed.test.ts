@@ -214,6 +214,41 @@ describe('rewind and clips from the box', () => {
     await sendSegment(RID2, 'bbbbbbbb', 1, [0, 1]);
     expect(existsSync(join(dir, 'bbbbbbbb_0_00001.ts'))).toBe(false);
   });
+  const seg0 = (k: number) => `aaaaaaaa_0_${String(k).padStart(5, '0')}.ts`;
+  const indexed = (dir: string) => readFileSync(join(dir, 'index.m3u8'), 'utf8').split('\n').filter((l) => l.endsWith('.ts'));
+
+  it('a playlist naming a segment still on its way: that one and the ones after wait for the next playlist, in order', async () => {
+    const dir = await feed.startBoxDvr('alice-room1');
+    await put(RID, seg0(0), fakeTs('0'));
+    await put(RID, seg0(2), fakeTs('2')); // 2 came before 1 (uploads run side by side)
+    await put(RID, 'v0.m3u8', playlist([[seg0(0), 2], [seg0(1), 2], [seg0(2), 2]]));
+    expect(indexed(dir)).toEqual([seg0(0)]);
+    await put(RID, seg0(1), fakeTs('1'));
+    await put(RID, 'v0.m3u8', playlist([[seg0(0), 2], [seg0(1), 2], [seg0(2), 2]]));
+    expect(indexed(dir)).toEqual([seg0(0), seg0(1), seg0(2)]);
+  });
+
+  it('two playlists at once hand each segment on once', async () => {
+    const dir = await feed.startBoxDvr('alice-room1');
+    for (const k of [0, 1, 2]) await put(RID, seg0(k), fakeTs(String(k)));
+    const list = playlist([0, 1, 2].map((k) => [seg0(k), 2]));
+    await Promise.all([put(RID, 'v0.m3u8', list), put(RID, 'v0.m3u8', list), put(RID, 'v0.m3u8', list)]);
+    expect(indexed(dir)).toEqual([seg0(0), seg0(1), seg0(2)]);
+  });
+
+  it('a segment still missing while three newer ones are here never comes: the rest goes on without it', async () => {
+    const dir = await feed.startBoxDvr('alice-room1');
+    for (const k of [0, 2, 3]) await put(RID, seg0(k), fakeTs(String(k)));
+    await put(RID, 'v0.m3u8', playlist([0, 1, 2, 3].map((k) => [seg0(k), 2])));
+    expect(indexed(dir)).toEqual([seg0(0)]);
+    await put(RID, seg0(4), fakeTs('4'));
+    await put(RID, 'v0.m3u8', playlist([0, 1, 2, 3, 4].map((k) => [seg0(k), 2])));
+    expect(indexed(dir)).toEqual([seg0(0), seg0(2), seg0(3), seg0(4)]);
+    // It does not come back later either.
+    await put(RID, seg0(1), fakeTs('1'));
+    await put(RID, 'v0.m3u8', playlist([1, 2, 3, 4].map((k) => [seg0(k), 2])));
+    expect(indexed(dir)).toEqual([seg0(0), seg0(2), seg0(3), seg0(4)]);
+  });
 });
 
 describe('the replay from the box', () => {

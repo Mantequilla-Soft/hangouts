@@ -143,6 +143,8 @@ interface Feed {
   hasMaster: boolean;
   /** Best-quality segments already handed on (by name). */
   handed: Set<string>;
+  /** The hand-on in progress: one playlist's at a time, in arrival order. */
+  handing: Promise<void>;
   recent: Seg[];
   /** Upload budget left (bytes) and when it was last topped up. */
   budget: number;
@@ -185,7 +187,7 @@ export async function putFeedFile(rid: string, token: string, file: string, body
     ensureSweeper();
     const dir = join(feedRoot(), rid);
     feed = {
-      rid, room: leg.roomName, dir, firstAt: now, lastAt: now, hasMaster: false, handed: new Set(), recent: [],
+      rid, room: leg.roomName, dir, firstAt: now, lastAt: now, hasMaster: false, handed: new Set(), handing: Promise.resolve(), recent: [],
       budget: cap, budgetAt: now, overBudgetLoggedAt: 0,
     };
     feeds.set(rid, feed);
@@ -214,7 +216,11 @@ export async function putFeedFile(rid: string, token: string, file: string, body
   // The newest feed of the room (OBS reconnected: a new leg, a new feed).
   const cur = roomFeed.get(feed.room);
   if (cur !== rid && (!cur || !feeds.has(cur) || feeds.get(cur)!.firstAt <= feed.firstAt)) roomFeed.set(feed.room, rid);
-  if (file === 'v0.m3u8') await handOn(feed, parsePlaylist(body.toString('utf8')));
+  if (file === 'v0.m3u8') {
+    const segs = parsePlaylist(body.toString('utf8'));
+    const f = feed;
+    await (f.handing = f.handing.then(() => handOn(f, segs)).catch((err) => log.warn('hand-on failed', { room: f.room, err: String(err) })));
+  }
   return { status: 204 };
 }
 
@@ -231,9 +237,28 @@ export function parsePlaylist(text: string): Seg[] {
   return out;
 }
 
+const segmentHere = (feed: Feed, seg: Seg) => stat(join(feed.dir, seg.file)).then(() => true, () => false);
+
+/**
+ * Hand the best quality's new segments on to rewind and the replay, in order
+ * (one playlist at a time: putFeedFile queues them per stream).
+ * A playlist can name a segment whose upload has not arrived yet (an older
+ * sender, a retry): it waits, and so do the ones after it, until a later
+ * playlist names it again. One still missing while three newer ones are here
+ * never comes (its upload failed): the rest goes on without it.
+ */
 async function handOn(feed: Feed, segs: Seg[]): Promise<void> {
-  for (const seg of segs) {
-    if (!BEST_SEGMENT_RE.test(seg.file) || feed.handed.has(seg.file)) continue;
+  const best = segs.filter((seg) => BEST_SEGMENT_RE.test(seg.file));
+  for (const [i, seg] of best.entries()) {
+    if (feed.handed.has(seg.file)) continue;
+    if (!(await segmentHere(feed, seg))) {
+      let newer = 0;
+      for (const later of best.slice(i + 1)) if (await segmentHere(feed, later)) newer += 1;
+      if (newer < 3) return;
+      feed.handed.add(seg.file);
+      log.warn('a segment never came, going on without it', { room: feed.room });
+      continue;
+    }
     feed.handed.add(seg.file);
     feed.recent.push(seg);
     if (feed.recent.length > RECENT) feed.recent.shift();

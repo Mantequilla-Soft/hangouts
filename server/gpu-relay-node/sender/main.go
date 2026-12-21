@@ -370,10 +370,15 @@ func endSession(resource, token string) {
 
 // uploadHLS puts every new segment, then every changed playlist, to the API.
 // ffmpeg writes each file under a temporary name and renames it when done
-// (hls_flags temp_file), so a listed file is complete. Segments go before the
-// playlists that name them. The API answering 404 or 410 means it takes no
-// files for this stream (a studio's OBS source): uploading stops, the stream
-// itself goes on.
+// (hls_flags temp_file), and writes a segment before the playlists that name
+// it. So each round reads the changed playlists FIRST, then lists the
+// segments: every segment a playlist names is in that list and goes up
+// before the playlist does. (Read after the segment uploads, a playlist could
+// name a segment ffmpeg wrote meanwhile, which the API would not have yet;
+// over a long link that happens every few seconds.) A round whose segment
+// uploads did not all go through sends no playlists: the next round tries
+// again. The API answering 404 or 410 means it takes no files for this
+// stream (a studio's OBS source): uploading stops, the stream itself goes on.
 func uploadHLS(ctx context.Context, dir, base, token string) {
 	client := &http.Client{Timeout: 15 * time.Second}
 	done := map[string]bool{}       // segments uploaded (or given up on)
@@ -387,91 +392,129 @@ func uploadHLS(ctx context.Context, dir, base, token string) {
 			return
 		case <-tick.C:
 		}
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		type file struct {
-			name string
-			mod  time.Time
-		}
-		var segs, playlists []file
-		present := map[string]bool{}
-		for _, e := range entries {
-			name := e.Name()
-			info, err := e.Info()
-			if err != nil || !info.Mode().IsRegular() {
-				continue
-			}
-			present[name] = true
-			switch {
-			case strings.HasSuffix(name, ".ts"):
-				if !done[name] {
-					segs = append(segs, file{name, info.ModTime()})
-				}
-			case strings.HasSuffix(name, ".m3u8"):
-				if !lists[name].Equal(info.ModTime()) {
-					playlists = append(playlists, file{name, info.ModTime()})
-				}
-			}
-		}
-		for name := range done {
-			if !present[name] {
-				delete(done, name)
-				delete(tries, name)
-			}
-		}
-		sort.Slice(segs, func(i, j int) bool { return segs[i].mod.Before(segs[j].mod) })
-		// Segments in parallel (one per quality at a time is plenty), then the playlists.
-		var wg sync.WaitGroup
-		var mu sync.Mutex
-		stopped := false
-		sem := make(chan struct{}, 3)
-		for _, s := range segs {
-			wg.Add(1)
-			sem <- struct{}{}
-			go func(s file) {
-				defer wg.Done()
-				defer func() { <-sem }()
-				code := put(ctx, client, base, token, dir, s.name, "video/mp2t")
-				mu.Lock()
-				defer mu.Unlock()
-				switch {
-				case code == http.StatusNotFound || code == http.StatusGone || code == http.StatusUnauthorized:
-					stopped = true
-				case code >= 200 && code < 300:
-					done[s.name] = true
-				default:
-					tries[s.name]++
-					if tries[s.name] >= 3 {
-						done[s.name] = true
-					}
-				}
-			}(s)
-		}
-		wg.Wait()
-		if stopped {
+		if !uploadRound(ctx, client, dir, base, token, done, tries, lists) {
 			log.Printf("the API takes no HLS files for this stream, not uploading")
 			return
-		}
-		for _, p := range playlists {
-			code := put(ctx, client, base, token, dir, p.name, "application/vnd.apple.mpegurl")
-			if code == http.StatusNotFound || code == http.StatusGone || code == http.StatusUnauthorized {
-				log.Printf("the API takes no HLS files for this stream, not uploading")
-				return
-			}
-			if code >= 200 && code < 300 {
-				lists[p.name] = p.mod
-			}
 		}
 	}
 }
 
-func put(ctx context.Context, client *http.Client, base, token, dir, name, ctype string) int {
-	body, err := os.ReadFile(filepath.Join(dir, name))
-	if err != nil {
-		return 0
+// uploadRound is one round of uploadHLS. False when the API wants no more files.
+func uploadRound(ctx context.Context, client *http.Client, dir, base, token string, done map[string]bool, tries map[string]int, lists map[string]time.Time) bool {
+	type playlist struct {
+		name string
+		mod  time.Time
+		body []byte
 	}
+	// 1. The playlists that changed, read now.
+	var playlists []playlist
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return true
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".m3u8") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() || lists[name].Equal(info.ModTime()) {
+			continue
+		}
+		body, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			continue
+		}
+		playlists = append(playlists, playlist{name, info.ModTime(), body})
+	}
+	// 2. The segments, listed after: all that those playlists name are here.
+	type file struct {
+		name string
+		mod  time.Time
+	}
+	var segs []file
+	present := map[string]bool{}
+	if entries, err = os.ReadDir(dir); err != nil {
+		return true
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".ts") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		present[name] = true
+		if !done[name] {
+			segs = append(segs, file{name, info.ModTime()})
+		}
+	}
+	for name := range done {
+		if !present[name] {
+			delete(done, name)
+			delete(tries, name)
+		}
+	}
+	sort.Slice(segs, func(i, j int) bool { return segs[i].mod.Before(segs[j].mod) })
+	// 3. Segments in parallel (one per quality at a time is plenty).
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	stopped := false
+	pending := false
+	sem := make(chan struct{}, 3)
+	for _, s := range segs {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(s file) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			body, err := os.ReadFile(filepath.Join(dir, s.name))
+			code := 0
+			if err == nil {
+				code = put(ctx, client, base, token, s.name, "video/mp2t", body)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case code == http.StatusNotFound || code == http.StatusGone || code == http.StatusUnauthorized:
+				stopped = true
+			case code >= 200 && code < 300:
+				done[s.name] = true
+			case err != nil:
+				done[s.name] = true // deleted by ffmpeg meanwhile
+			default:
+				tries[s.name]++
+				if tries[s.name] >= 3 {
+					done[s.name] = true
+				} else {
+					pending = true
+				}
+			}
+		}(s)
+	}
+	wg.Wait()
+	if stopped {
+		return false
+	}
+	// 4. Then the playlists as read in step 1, unless a segment they may name is still to go.
+	if pending {
+		return true
+	}
+	for _, p := range playlists {
+		code := put(ctx, client, base, token, p.name, "application/vnd.apple.mpegurl", p.body)
+		if code == http.StatusNotFound || code == http.StatusGone || code == http.StatusUnauthorized {
+			return false
+		}
+		if code >= 200 && code < 300 {
+			lists[p.name] = p.mod
+		}
+	}
+	return true
+}
+
+func put(ctx context.Context, client *http.Client, base, token, name, ctype string, body []byte) int {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, base+"/"+url.PathEscape(name), bytes.NewReader(body))
 	if err != nil {
 		return 0

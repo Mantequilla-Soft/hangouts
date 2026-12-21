@@ -609,7 +609,10 @@ talks WHIP to `${PUBLIC_WHIP_BASE}/<owner>/<slug>`.
   (`PUT /gpu-relay/feed/<rid>/<file>`). For that stream this server runs no
   egress: HLS viewers get the box's playlists, and the DVR (rewind, clips) and
   the replay take the best quality's segments (hard links under
-  `/tmp/livekit-recordings`). So the replay is the source quality at
+  `/tmp/livekit-recordings`). The box sends a playlist only after every
+  segment it names; a segment a playlist names that has not arrived yet waits
+  to be handed on (and the ones after it), and is skipped once three newer
+  ones are here. So the replay is the source quality at
   `GPU_RELAY_VIDEO_KBPS`, larger than the 3000 kbps egress file. If the box's
   files stop for 15 s while OBS still publishes, this server records the rest
   with its own egresses and joins the replay from both parts. The box tests
