@@ -7,15 +7,18 @@ import {
   hashStreamSecret, verifyStreamSecret, encryptStreamSecret, decryptStreamSecret,
 } from './streamSecrets.js';
 import * as vast from './vastClient.js';
+import { regionOfAddress, regionOfCountry, countriesOf, countriesNotOf, type Region } from './relayRegions.js';
 import type { Collection } from 'mongodb';
-import type { VastOffer, VastInstance } from './vastClient.js';
+import type { VastOffer, VastInstance, VastVolume, CreateInstanceOptions } from './vastClient.js';
 
 /**
  * GPU relay for OBS streams (owner, 2026-12-14).
  *
- * An eligible streamer gets their own rented vast.ai GPU box ("node"). When OBS
- * connects to /whip/<owner>/<slug> and the node is ready, headlessStreams.ts
- * hands OBS's offer to the node instead of the ingress:
+ * An eligible streamer gets a rented vast.ai GPU box ("node"). Streamers share
+ * boxes: a running box in the streamer's region with room (fewer than
+ * GPU_RELAY_STREAMS_PER_BOX streamers on it) is used before a new one is
+ * rented. When OBS connects to /whip/<owner>/<slug> and the node is ready,
+ * headlessStreams.ts hands OBS's offer to the node instead of the ingress:
  *
  *   OBS ──WHIP──> node: MediaMTX (jitter buffer, NACK close to the streamer)
  *                  └─ ffmpeg: decode, NVENC re-encode (CBR, 2 s keyframes), Opus
@@ -36,6 +39,19 @@ import type { VastOffer, VastInstance } from './vastClient.js';
  * up in GPU_RELAY_BOOT_TIMEOUT_MIN is destroyed and the next offer tried
  * (some hosts never start the container).
  *
+ * Regions (GPU_RELAY_REGIONS): boxes are rented near the streamer (eu, us,
+ * asia; lib/relayRegions.ts tells a streamer's region from their address), so
+ * the bad part of a home connection is short and the box crosses the ocean
+ * over a data centre's line.
+ *
+ * Home machines (GPU_RELAY_HOMES): on a few good, cheap machines per region we
+ * keep a small vast volume holding the box's packages and binaries. A box
+ * rented on a home mounts it and skips the downloads (about a minute to ready
+ * instead of several). Homes come first when renting; a region with fewer
+ * homes than wanted makes the next suitable machine one (the volume is made
+ * with the box). A home that fails, is never free when needed, or goes unused
+ * for GPU_RELAY_HOME_IDLE_DAYS is given up and its volume deleted.
+ *
  * Multi-GPU hosts: NVIDIA's encoder in a container that got one GPU of several
  * fails ("unsupported device", driver >= 565, still in 610). The node preloads
  * gpu-relay-node/nvenc_onegpu.c, which hides the host's other GPUs from it.
@@ -45,10 +61,14 @@ import type { VastOffer, VastInstance } from './vastClient.js';
  */
 
 export type NodePhase = 'renting' | 'booting' | 'ready' | 'failed' | 'destroying';
+/** A region, or 'any' while GPU_RELAY_REGIONS is empty (one pool). */
+export type PoolRegion = Region | 'any';
 
 export interface RelayNode {
   id: string;
+  /** The streamer whose need rented it (others may share it). */
   owner: string;
+  region: PoolRegion;
   phase: NodePhase;
   instanceId: number | null;
   machineId: number | null;
@@ -69,6 +89,12 @@ export interface RelayNode {
   encoder: string | null;
   /** The box reported its setup finished (POST /gpu-relay/node/ready). */
   calledBack: boolean;
+  /** The home machine whose volume the box mounts (its machine id), or null. */
+  home: number | null;
+  /** The volume came with this rent ('created') or was an existing home's ('attached'). */
+  volume: 'attached' | 'created' | null;
+  /** What the volume did for the box's setup (none, hit, filled), as it reported. */
+  cache: string | null;
   createdAt: number;
   phaseAt: number;
   rentedAt: number | null;
@@ -107,7 +133,8 @@ interface RelayLeg {
 const nodes = new Map<string, RelayNode>();
 /** The node records are loaded (startGpuRelay): a node not in `nodes` is not ours. */
 let nodesLoaded = false;
-const byOwner = new Map<string, string>();
+/** Each streamer's box, and when they last used it (warm-up, stream). */
+const assigned = new Map<string, { nodeId: string; at: number }>();
 const legs = new Map<string, RelayLeg>();
 /** vast machine ids that failed us recently → until when to skip them. */
 const badMachines = new Map<number, number>();
@@ -133,6 +160,22 @@ const NO_NVENC_GPU = /\b(A100|A800|H100|H800|H200|GH200|B100|B200|A30|MI\d+)\b/i
 const MIN_DRIVER_MAJOR = 570;
 const COLLECTION = 'gpu-relay-nodes';
 const RENTS_COLLECTION = 'gpu-relay-rents';
+const HOMES_COLLECTION = 'gpu-relay-homes';
+/** Where a home's volume is mounted in the box, and our folder on it. */
+const HOME_MOUNT = '/data';
+const HOME_CACHE_DIR = '/data/relay-cache';
+/** A home that had no free GPU this many times in a row when we needed one is given up. */
+const HOME_MAX_MISSES = 20;
+/** A home that failed us this many times (boxes on it no good) is given up. */
+const HOME_MAX_FAILURES = 2;
+/** A new home whose volume vast never lists within this time is forgotten. */
+const HOME_PENDING_MS = 60 * 60_000;
+/** Homes need a reliable host. */
+const HOME_MIN_RELIABILITY = 0.98;
+/** No boxes in these countries (the national firewall makes the onward leg unreliable). */
+const NO_BOX_COUNTRIES = ['CN'];
+/** In the offers we ping, 100 ms of round trip weigh like this much USD per hour. */
+const USD_PER_100_MS = 0.03;
 /** How often all our labelled boxes are checked against our records. */
 const STRAY_SWEEP_MS = 10 * 60_000;
 const DAY_MS = 24 * 60 * 60_000;
@@ -180,6 +223,30 @@ export function isRelayEligible(owner: string, premium: boolean): boolean {
   return config.GPU_RELAY_MODE === 'pro' && premium;
 }
 
+// ── regions ──────────────────────────────────────────────────────────────────
+
+export function regionsOn(): boolean {
+  return config.GPU_RELAY_REGIONS.length > 0;
+}
+
+/** The region boxes go to when we do not know the streamer's: the first listed. */
+export function defaultRegion(): PoolRegion {
+  return regionsOn() ? config.GPU_RELAY_REGIONS[0].region : 'any';
+}
+
+/** The farthest round trip (ms) a box in the region may be from this server, 0 = no limit. */
+export function maxRttFor(region: PoolRegion): number {
+  if (region === 'any') return config.GPU_RELAY_MAX_RTT_MS;
+  return config.GPU_RELAY_REGIONS.find((r) => r.region === region)?.maxRttMs ?? 0;
+}
+
+/** The streamer's region from their address; unknown or not rented in: the default. */
+export function streamerRegion(ip?: string | null): PoolRegion {
+  if (!regionsOn()) return 'any';
+  const r = ip ? regionOfAddress(ip) : null;
+  return r && config.GPU_RELAY_REGIONS.some((x) => x.region === r) ? r : defaultRegion();
+}
+
 export function relayPublicBase(): string {
   if (config.GPU_RELAY_PUBLIC_BASE) return config.GPU_RELAY_PUBLIC_BASE.replace(/\/+$/, '');
   return config.PUBLIC_WHIP_BASE.replace(/\/+$/, '').replace(/\/whip$/, '');
@@ -208,9 +275,18 @@ function driverMajor(v: string | undefined): number {
   return Number.isFinite(n) ? n : 0;
 }
 
-/** The vast search: one GPU, verified, fast enough uplink, room for our two ports. */
-export function offerQuery(): Record<string, unknown> {
+/**
+ * The vast search: one GPU, verified, fast enough uplink, room for our two
+ * ports; in the region's countries, and only on the given machines (homes)
+ * when there are some.
+ */
+export function offerQuery(region: PoolRegion = 'any', machines?: number[]): Record<string, unknown> {
+  const where: Record<string, unknown> = {};
+  if (region === 'eu') where.geolocation = { notin: [...countriesNotOf('eu'), ...NO_BOX_COUNTRIES] };
+  else if (region !== 'any') where.geolocation = { in: countriesOf(region).filter((c) => !NO_BOX_COUNTRIES.includes(c)) };
+  if (machines) where.machine_id = { in: machines };
   return {
+    ...where,
     verified: { eq: true },
     external: { eq: false },
     rentable: { eq: true },
@@ -229,14 +305,17 @@ export function offerQuery(): Record<string, unknown> {
   };
 }
 
-/** Usable offers, cheapest real cost first. */
-export function rankOffers(offers: VastOffer[], now = Date.now()): VastOffer[] {
+/** Usable offers (in the region), cheapest real cost first. */
+export function rankOffers(offers: VastOffer[], now = Date.now(), region: PoolRegion = 'any'): VastOffer[] {
   const countries = config.GPU_RELAY_COUNTRIES;
   return offers
     .filter((o) => {
       if (NO_NVENC_GPU.test(o.gpu_name ?? '')) return false;
       if (driverMajor(o.driver_version) < MIN_DRIVER_MAJOR) return false;
-      if (countries.length > 0 && !countries.includes(countryOf(o.geolocation))) return false;
+      const cc = countryOf(o.geolocation);
+      if (NO_BOX_COUNTRIES.includes(cc)) return false;
+      if (region !== 'any' && regionOfCountry(cc) !== region) return false;
+      if (countries.length > 0 && !countries.includes(cc)) return false;
       const bad = badMachines.get(o.machine_id);
       if (bad && bad > now) return false;
       return offerUsdHour(o) <= config.GPU_RELAY_MAX_USD_HOUR;
@@ -269,7 +348,7 @@ async function persist(n: RelayNode): Promise<void> {
 
 async function forget(n: RelayNode): Promise<void> {
   nodes.delete(n.id);
-  if (byOwner.get(n.owner) === n.id) byOwner.delete(n.owner);
+  for (const [owner, a] of assigned) if (a.nodeId === n.id) assigned.delete(owner);
   try {
     const col = await nodeCollection();
     await col?.deleteOne({ _id: n.id });
@@ -346,6 +425,110 @@ export function rentBlockedBy(owner: string, self?: RelayNode, now = Date.now())
   return null;
 }
 
+// ── home machines (volumes) ──────────────────────────────────────────────────
+
+/** A machine where we keep a volume with the box's tools (GPU_RELAY_HOMES). */
+export interface Home {
+  _id: number; // vast machine id
+  region: PoolRegion;
+  /** Our volume there; null until vast lists the one made with a box. */
+  volumeId: number | null;
+  name: string;
+  sizeGb: number;
+  usdGbMonth: number;
+  gpu: string;
+  location: string;
+  createdAt: number;
+  /** Last rent on it, or last stream a box on it carried. */
+  lastUsedAt: number;
+  /** Rents in its region in a row that found no free GPU on it. */
+  misses: number;
+  /** Boxes on it that were no good, since the last one that carried a stream. */
+  failures: number;
+}
+const homes = new Map<number, Home>();
+
+let homeCol: Collection<Home> | null = null;
+async function homeCollection(): Promise<Collection<Home> | null> {
+  if (homeCol) return homeCol;
+  const db = await getLiveDb();
+  if (!db) return null;
+  homeCol = db.collection<Home>(HOMES_COLLECTION);
+  return homeCol;
+}
+
+async function saveHome(h: Home): Promise<void> {
+  homes.set(h._id, h);
+  try {
+    await (await homeCollection())?.replaceOne({ _id: h._id }, h, { upsert: true });
+  } catch (err) {
+    log.warn(`saving home ${h._id} failed`, err);
+  }
+}
+
+async function dropHome(h: Home): Promise<void> {
+  homes.delete(h._id);
+  try {
+    await (await homeCollection())?.deleteOne({ _id: h._id });
+  } catch (err) {
+    log.warn(`deleting home record ${h._id} failed`, err);
+  }
+}
+
+/** How many homes the region should have (none in a region we do not rent in). */
+export function homeTarget(region: PoolRegion): number {
+  if (region === 'any' || !config.GPU_RELAY_REGIONS.some((r) => r.region === region)) return 0;
+  return config.GPU_RELAY_HOMES[region] ?? 0;
+}
+
+function volumePrefix(): string {
+  return `${config.GPU_RELAY_LABEL.replace(/-/g, '_')}_home_`;
+}
+
+/** Our volumes are named `<label>_home_<machine id>` (vast allows letters, digits and _). */
+export function homeVolumeName(machineId: number): string {
+  return `${volumePrefix()}${machineId}`;
+}
+
+/** The machine id in one of our volume names, or null when the volume is not ours. */
+export function machineOfVolumeName(name: string | null | undefined): number | null {
+  const v = String(name ?? '');
+  if (!v.startsWith(volumePrefix())) return null;
+  const id = Number(v.slice(volumePrefix().length));
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
+/** Volume storage on the offer's machine, USD per GB per month (null: no volume can be made there). */
+export function volumeUsdGbMonth(o: VastOffer): number | null {
+  if (!o.avail_vol_ask_id || !o.avail_vol_dph || o.avail_vol_dph <= 0) return null;
+  return o.avail_vol_dph * 730;
+}
+
+/** The offer's machine would make a good home: room for the volume, cheap storage, a reliable host. */
+export function canBeHome(o: VastOffer): boolean {
+  const price = volumeUsdGbMonth(o);
+  return price !== null && price <= config.GPU_RELAY_HOME_MAX_USD_GB_MONTH
+    && (o.avail_vol_size ?? 0) >= config.GPU_RELAY_HOME_GB
+    && (o.reliability2 ?? 0) >= HOME_MIN_RELIABILITY;
+}
+
+/** A box of ours (being rented, or not yet destroyed) holds the home's volume. */
+function homeInUse(machineId: number): boolean {
+  for (const n of nodes.values()) {
+    if (n.home === machineId && (n.instanceId !== null || n.phase === 'renting')) return true;
+  }
+  return false;
+}
+
+function homesIn(region: PoolRegion): Home[] {
+  return [...homes.values()].filter((h) => h.region === region);
+}
+
+/** The region's homes a box could go to now: volume known, not in use, machine not benched. */
+function freeHomes(region: PoolRegion, now: number): Home[] {
+  return homesIn(region).filter((h) => h.volumeId !== null && !homeInUse(h._id) && !((badMachines.get(h._id) ?? 0) > now));
+}
+
 function setPhase(n: RelayNode, phase: NodePhase, error: string | null = n.error): void {
   n.phase = phase;
   n.phaseAt = Date.now();
@@ -363,12 +546,13 @@ export function nodeIdFromLabel(label: string | null | undefined): string | null
   return id;
 }
 
-function newNode(owner: string): RelayNode {
+function newNode(owner: string, region: PoolRegion): RelayNode {
   const now = Date.now();
   const token = randomBytes(32).toString('base64url');
   return {
     id: randomBytes(9).toString('base64url').replace(/[^A-Za-z0-9]/g, 'x'),
     owner,
+    region,
     phase: 'renting',
     instanceId: null, machineId: null, offerId: null,
     gpu: '', location: '', usdHour: 0, cpuCores: 0,
@@ -379,6 +563,7 @@ function newNode(owner: string): RelayNode {
     token,
     encoder: null,
     calledBack: false,
+    home: null, volume: null, cache: null,
     createdAt: now, phaseAt: now, rentedAt: null, lastUsedAt: now, lastCheckAt: 0,
     attempts: 0, strikes: 0, unreachableSince: null, rttMs: null, lostChecks: 0, error: null,
   };
@@ -400,7 +585,19 @@ export const ONSTART = [
   'exec >>/root/relay-boot.log 2>&1',
   'echo "== boot $(date -u)"',
   'export DEBIAN_FRONTEND=noninteractive',
-  'for i in $(seq 1 8); do apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates xz-utils gcc libc6-dev >/dev/null && break; sleep 15; done',
+  '# On a home machine our volume holds the packages an earlier box downloaded.',
+  'C=${RELAY_CACHE_DIR:-}',
+  'OS=$(. /etc/os-release 2>/dev/null; echo "${VERSION_CODENAME:-os}")',
+  'if [ -n "$C" ] && mkdir -p "$C/apt-$OS/partial" "$C/apt-build-$OS/partial" 2>/dev/null && [ -w "$C" ]; then echo "cache: $C"; else C=; fi',
+  'if [ -n "$C" ] && ls "$C/apt-$OS"/*.deb >/dev/null 2>&1 && dpkg -i "$C/apt-$OS"/*.deb >/dev/null 2>&1 && command -v curl >/dev/null; then',
+  '  echo "packages from the volume"',
+  'else',
+  '  for i in $(seq 1 8); do',
+  '    apt-get update -qq && apt-get install -y -qq --no-install-recommends ${C:+-o Dir::Cache::Archives=$C/apt-$OS} curl ca-certificates xz-utils >/dev/null \\',
+  '      && apt-get install -y -qq --no-install-recommends ${C:+-o Dir::Cache::Archives=$C/apt-build-$OS} gcc libc6-dev >/dev/null && break',
+  '    sleep 15',
+  '  done',
+  'fi',
   'mkdir -p /opt/relay',
   'end=$((SECONDS + ${RELAY_BOOT_FETCH_SEC:-900}))',
   'until curl -fsS --max-time 20 "$RELAY_PUBLIC_BASE/gpu-relay/node/watchdog.sh" -o /opt/relay/watchdog.sh && curl -fsS --max-time 20 "$RELAY_PUBLIC_BASE/gpu-relay/node/bootstrap.sh" -o /root/relay-bootstrap.sh; do',
@@ -417,9 +614,11 @@ export const ONSTART = [
   '',
 ].join('\n');
 
-function instanceEnv(n: RelayNode): Record<string, string> {
+function instanceEnv(n: RelayNode, cache = false): Record<string, string> {
   if (!n.token) throw new Error('node token gone');
   return {
+    // A home's volume: the box takes its tools from there and leaves new ones.
+    ...(cache ? { RELAY_CACHE_DIR: HOME_CACHE_DIR } : {}),
     // Identity ports (>= 70000): vast picks a free port and maps it to the
     // SAME number inside, so what MediaMTX advertises is what OBS reaches.
     '-p 70000:70000/udp': '1',
@@ -433,6 +632,18 @@ function instanceEnv(n: RelayNode): Record<string, string> {
     RELAY_PUB_PASS: n.pubPass,
     RELAY_PUBLIC_BASE: relayPublicBase(),
     RELAY_VIDEO_KBPS: String(config.GPU_RELAY_VIDEO_KBPS),
+  };
+}
+
+function instanceOptions(n: RelayNode, volume?: CreateInstanceOptions['volume']): CreateInstanceOptions {
+  return {
+    image: NODE_IMAGE,
+    disk: 16,
+    label: labelFor(n.id),
+    env: instanceEnv(n, Boolean(volume)),
+    onstart: ONSTART,
+    runtype: 'ssh_direc ssh_proxy',
+    ...(volume ? { volume } : {}),
   };
 }
 
@@ -470,20 +681,57 @@ function systemPing(ip: string): Promise<number | null> {
 }
 let pingImpl: (ip: string) => Promise<number | null> = systemPing;
 
-/** Drop the offers that answer a ping from farther than GPU_RELAY_MAX_RTT_MS (silent ones stay). */
-async function nearOffers(offers: VastOffer[]): Promise<VastOffer[]> {
-  if (config.GPU_RELAY_MAX_RTT_MS <= 0) return offers;
-  const head = offers.slice(0, PING_OFFERS);
-  const rtts = await Promise.all(head.map((o) => (o.public_ipaddr ? pingImpl(o.public_ipaddr.trim()).catch(() => null) : Promise.resolve(null))));
-  const near = head.filter((o, i) => {
-    const rtt = rtts[i];
-    if (rtt !== null && rtt > config.GPU_RELAY_MAX_RTT_MS) {
+/**
+ * Ping the home offers and the first others: drop the ones that answer from
+ * farther than the region allows (silent ones stay), and order each group by
+ * price plus round trip (USD_PER_100_MS; a silent one counts as at the
+ * limit). Homes stay in front: a box there is ready in about a minute. No
+ * limit set: no pings, order unchanged.
+ */
+async function nearOffers(homeOffers: VastOffer[], others: VastOffer[], region: PoolRegion): Promise<VastOffer[]> {
+  const max = maxRttFor(region);
+  if (max <= 0) return [...homeOffers, ...others];
+  const head = others.slice(0, PING_OFFERS);
+  const pinged = [...homeOffers, ...head];
+  const rtts = await Promise.all(pinged.map((o) => (o.public_ipaddr ? pingImpl(o.public_ipaddr.trim()).catch(() => null) : Promise.resolve(null))));
+  const rttOf = new Map<VastOffer, number | null>(pinged.map((o, i) => [o, rtts[i]]));
+  const near = (o: VastOffer) => {
+    const rtt = rttOf.get(o) ?? null;
+    if (rtt !== null && rtt > max) {
       log.info('skipping a far-away offer', { offer: o.id, location: o.geolocation, rttMs: rtt });
       return false;
     }
     return true;
-  });
-  return [...near, ...offers.slice(PING_OFFERS)];
+  };
+  const score = (o: VastOffer) => offerUsdHour(o) + ((rttOf.get(o) ?? max) / 100) * USD_PER_100_MS;
+  const byScore = (a: VastOffer, b: VastOffer) => score(a) - score(b);
+  return [...homeOffers.filter(near).sort(byScore), ...head.filter(near).sort(byScore), ...others.slice(PING_OFFERS)];
+}
+
+/**
+ * The region's homes with a free GPU (cheapest offer each); a home without
+ * one counts a miss (HOME_MAX_MISSES in a row and it is given up).
+ */
+async function homeOffersFor(region: PoolRegion, now: number): Promise<VastOffer[]> {
+  const free = freeHomes(region, now);
+  if (free.length === 0) return [];
+  const ids = free.map((h) => h._id);
+  let found: VastOffer[];
+  try {
+    found = await vast.searchOffers(offerQuery(region, ids));
+  } catch (err) {
+    log.warn('home offer search failed', err);
+    return [];
+  }
+  const ranked = rankOffers(found, now, region).filter((o) => ids.includes(o.machine_id));
+  const one = ranked.filter((o, i) => ranked.findIndex((x) => x.machine_id === o.machine_id) === i);
+  for (const h of free) {
+    if (!one.some((o) => o.machine_id === h._id)) {
+      h.misses += 1;
+      await saveHome(h);
+    }
+  }
+  return one;
 }
 
 async function rent(n: RelayNode): Promise<void> {
@@ -494,41 +742,78 @@ async function rent(n: RelayNode): Promise<void> {
     log.warn(`no box for ${n.owner}: ${blocked}`, { spentLastDayUsd: Math.round(spentLastDayUsd() * 100) / 100 });
     return failNode(n, blocked);
   }
+  const now = Date.now();
   let offers: VastOffer[];
   try {
-    offers = await nearOffers(rankOffers(await vast.searchOffers(offerQuery())));
+    const others = rankOffers(await vast.searchOffers(offerQuery(n.region)), now, n.region);
+    const homeOffers = await homeOffersFor(n.region, now);
+    const atHomes = new Set(homeOffers.map((o) => o.machine_id));
+    offers = await nearOffers(homeOffers, others.filter((o) => !atHomes.has(o.machine_id)), n.region);
   } catch (err) {
     log.warn(`offer search failed for node ${n.id}`, err);
     return failNode(n, 'vast_unavailable');
   }
   for (const o of offers.slice(0, 5)) {
-    try {
-      const id = await vast.createInstance(o.id, {
-        image: NODE_IMAGE,
-        disk: 16,
-        label: labelFor(n.id),
-        env: instanceEnv(n),
-        onstart: ONSTART,
-        runtype: 'ssh_direc ssh_proxy',
-      });
-      n.instanceId = id;
-      n.offerId = o.id;
-      n.machineId = o.machine_id;
-      n.gpu = o.gpu_name;
-      n.location = o.geolocation ?? '';
-      n.usdHour = Math.round(offerUsdHour(o) * 1000) / 1000;
-      n.cpuCores = o.cpu_cores_effective ?? 0;
-      n.rentedAt = Date.now();
-      n.ip = null; n.whipPort = null; n.udpPort = null; n.calledBack = false; n.encoder = null;
-      n.unreachableSince = null; n.rttMs = null; n.lostChecks = 0;
-      setPhase(n, 'booting', null);
-      await recordRent({ _id: id, nodeId: n.id, owner: n.owner, usdHour: n.usdHour, rentedAt: n.rentedAt, endedAt: null });
-      log.info('rented', { node: n.id, owner: n.owner, instance: id, gpu: n.gpu, location: n.location, usdHour: n.usdHour });
-      await persist(n);
-      return;
-    } catch (err) {
-      log.warn(`rent of offer ${o.id} failed`, err);
+    // A home's volume goes with the box; a region short of homes makes this
+    // machine one when it is good enough (the volume comes with the box).
+    const home = homes.get(o.machine_id);
+    let volume: CreateInstanceOptions['volume'];
+    let kind: RelayNode['volume'] = null;
+    if (home && home.volumeId !== null && !homeInUse(home._id)) {
+      volume = { attach: home.volumeId, mountPath: HOME_MOUNT };
+      kind = 'attached';
+    } else if (!home && homesIn(n.region).length < homeTarget(n.region) && canBeHome(o) && o.avail_vol_ask_id) {
+      volume = { create: o.avail_vol_ask_id, sizeGb: config.GPU_RELAY_HOME_GB, name: homeVolumeName(o.machine_id), mountPath: HOME_MOUNT };
+      kind = 'created';
     }
+    // Claimed before the call: a rent at the same moment leaves the volume alone.
+    n.home = kind ? o.machine_id : null;
+    let id: number | null = null;
+    try {
+      id = await vast.createInstance(o.id, instanceOptions(n, volume));
+    } catch (err) {
+      log.warn(`rent of offer ${o.id}${kind ? ` (volume ${kind})` : ''} failed`, err);
+      if (kind) {
+        // What vast refused may be the volume part: the same offer without it.
+        kind = null;
+        n.home = null;
+        try { id = await vast.createInstance(o.id, instanceOptions(n)); } catch (err2) { log.warn(`rent of offer ${o.id} failed`, err2); }
+      }
+    }
+    if (id === null) {
+      n.home = null;
+      continue;
+    }
+    n.instanceId = id;
+    n.offerId = o.id;
+    n.machineId = o.machine_id;
+    n.gpu = o.gpu_name;
+    n.location = o.geolocation ?? '';
+    n.usdHour = Math.round(offerUsdHour(o) * 1000) / 1000;
+    n.cpuCores = o.cpu_cores_effective ?? 0;
+    n.rentedAt = Date.now();
+    n.volume = kind;
+    n.ip = null; n.whipPort = null; n.udpPort = null; n.calledBack = false; n.encoder = null; n.cache = null;
+    n.unreachableSince = null; n.rttMs = null; n.lostChecks = 0;
+    setPhase(n, 'booting', null);
+    await recordRent({ _id: id, nodeId: n.id, owner: n.owner, usdHour: n.usdHour, rentedAt: n.rentedAt, endedAt: null });
+    if (kind === 'created') {
+      await saveHome({
+        _id: o.machine_id, region: n.region, volumeId: null, name: homeVolumeName(o.machine_id),
+        sizeGb: config.GPU_RELAY_HOME_GB, usdGbMonth: Math.round((volumeUsdGbMonth(o) ?? 0) * 1000) / 1000,
+        gpu: o.gpu_name, location: o.geolocation ?? '', createdAt: n.rentedAt, lastUsedAt: n.rentedAt, misses: 0, failures: 0,
+      });
+    } else if (kind === 'attached' && home) {
+      home.lastUsedAt = n.rentedAt;
+      home.misses = 0;
+      await saveHome(home);
+    }
+    log.info('rented', {
+      node: n.id, owner: n.owner, region: n.region, instance: id, gpu: n.gpu, location: n.location, usdHour: n.usdHour,
+      ...(kind ? { volume: kind, home: o.machine_id } : {}),
+    });
+    await persist(n);
+    return;
   }
   return failNode(n, offers.length ? 'rent_failed' : 'no_offer');
 }
@@ -548,6 +833,11 @@ async function failNode(n: RelayNode, error: string): Promise<void> {
 async function retryNode(n: RelayNode, error: string): Promise<void> {
   if (n.machineId !== null) badMachines.set(n.machineId, Date.now() + BAD_MACHINE_MS);
   log.info('dropping box', { node: n.id, instance: n.instanceId, error, attempt: n.attempts });
+  const home = n.home !== null ? homes.get(n.home) : undefined;
+  if (home) {
+    home.failures += 1;
+    await saveHome(home);
+  }
   if (n.instanceId !== null) {
     const id = n.instanceId;
     try {
@@ -559,6 +849,8 @@ async function retryNode(n: RelayNode, error: string): Promise<void> {
       return failNode(n, error);
     }
   }
+  n.home = null;
+  n.volume = null;
   if (n.attempts >= MAX_ATTEMPTS || !n.token) return failNode(n, error);
   await rent(n);
 }
@@ -759,6 +1051,78 @@ async function sweepStrays(now = Date.now()): Promise<void> {
   for (const r of [...rents.values()]) {
     if (r.endedAt === null && !listed.has(r._id) && r.rentedAt < now - 5 * 60_000) await endRent(r._id, now);
   }
+  if (homes.size > 0 || Object.values(config.GPU_RELAY_HOMES).some((c) => (c ?? 0) > 0)) await sweepHomes(now);
+}
+
+/** Why a home is given up now, or null. Homes are looked at best first (last used). */
+function giveUpReason(h: Home, keptInRegion: number, now: number): string | null {
+  if (keptInRegion >= homeTarget(h.region)) return homeTarget(h.region) === 0 ? 'not_wanted' : 'too_many';
+  if (h.failures >= HOME_MAX_FAILURES) return 'failed';
+  if (h.misses >= HOME_MAX_MISSES) return 'never_free';
+  if (now - h.lastUsedAt > config.GPU_RELAY_HOME_IDLE_DAYS * DAY_MS) return 'unused';
+  return null;
+}
+
+/**
+ * Homes against vast's list of our volumes, every STRAY_SWEEP_MS: a new home
+ * learns its volume id (found by its name, else as the one new volume on its
+ * machine); one whose volume never shows up is forgotten; a volume with our
+ * name and no home is deleted; homes no longer wanted (failed, never free,
+ * unused, more than the region wants) are given up. A volume a box still uses
+ * is never touched.
+ */
+async function sweepHomes(now = Date.now()): Promise<void> {
+  let vols: VastVolume[];
+  try {
+    vols = await vast.listVolumes();
+  } catch (err) {
+    log.warn('volume list failed', err);
+    return;
+  }
+  const nameOf = (v: VastVolume) => v.label ?? v.name ?? null;
+  const known = new Set([...homes.values()].map((h) => h.volumeId).filter((id): id is number => id !== null));
+  for (const h of [...homes.values()]) {
+    if (h.volumeId !== null) continue;
+    const byName = vols.find((x) => machineOfVolumeName(nameOf(x)) === h._id && !known.has(x.id));
+    // vast may not keep the name: then the one unnamed volume made on the machine since.
+    const onMachine = vols.filter((x) => x.machine_id === h._id && !known.has(x.id));
+    const v = byName ?? (onMachine.length === 1 && !nameOf(onMachine[0])
+      && (onMachine[0].start_date ?? 0) * 1000 >= h.createdAt - 10 * 60_000 ? onMachine[0] : undefined);
+    if (v) {
+      h.volumeId = v.id;
+      known.add(v.id);
+      log.info('home ready', { machine: h._id, volume: v.id, region: h.region, location: h.location, usdGbMonth: h.usdGbMonth });
+      await saveHome(h);
+    } else if (now - h.createdAt > HOME_PENDING_MS && !homeInUse(h._id)) {
+      log.info('home never got its volume, forgotten', { machine: h._id });
+      await dropHome(h);
+    }
+  }
+  for (const v of vols) {
+    const m = machineOfVolumeName(nameOf(v));
+    if (m === null || known.has(v.id) || (v.instances?.length ?? 0) > 0) continue;
+    const h = homes.get(m);
+    if (h && (h.volumeId === null || h.volumeId === v.id)) continue;
+    log.info('deleting a volume with our name that no home has', { volume: v.id, machine: m });
+    try { await vast.deleteVolume(v.id); } catch (err) { log.warn(`delete of volume ${v.id} failed`, err); }
+  }
+  const kept: Record<string, number> = {};
+  const best = [...homes.values()].filter((h) => h.volumeId !== null).sort((a, b) => b.lastUsedAt - a.lastUsedAt);
+  for (const h of best) {
+    const why = giveUpReason(h, kept[h.region] ?? 0, now);
+    if (!why || homeInUse(h._id)) {
+      kept[h.region] = (kept[h.region] ?? 0) + 1;
+      continue;
+    }
+    try {
+      await vast.deleteVolume(h.volumeId as number);
+      await dropHome(h);
+      log.info('gave up a home', { machine: h._id, volume: h.volumeId, region: h.region, reason: why });
+    } catch (err) {
+      kept[h.region] = (kept[h.region] ?? 0) + 1;
+      log.warn(`delete of volume ${h.volumeId} failed`, err);
+    }
+  }
 }
 
 function ensureTimer(): void {
@@ -767,25 +1131,63 @@ function ensureTimer(): void {
   timer.unref?.();
 }
 
+/** Streamers on a box: those with a stream through it, and those who used it within the idle time. */
+function usersOf(n: RelayNode, now: number): Set<string> {
+  const users = new Set<string>();
+  for (const l of legs.values()) if (l.nodeId === n.id) users.add(l.owner);
+  for (const [owner, a] of assigned) {
+    if (a.nodeId === n.id && now - a.at < config.GPU_RELAY_IDLE_MIN * 60_000) users.add(owner);
+  }
+  return users;
+}
+
 /**
- * The owner's node, renting one if there is none (or only a failed one that
- * has had its pause). Using a node (warm-up, stream) also restarts its idle
- * clock. Never throws.
+ * A box in the region with room for one more streamer: ready ones first, then
+ * the fullest (fewer boxes, lower cost). Null when none.
  */
-export function ensureNode(owner: string): RelayNode | null {
+function shareableNode(region: PoolRegion, owner: string, now: number): RelayNode | null {
+  let best: RelayNode | null = null;
+  let bestScore = -1;
+  for (const n of nodes.values()) {
+    if (n.region !== region || (n.phase !== 'ready' && n.phase !== 'booting' && n.phase !== 'renting')) continue;
+    const users = usersOf(n, now);
+    users.delete(owner);
+    if (users.size >= config.GPU_RELAY_STREAMS_PER_BOX || legsOf(n.id) >= config.GPU_RELAY_STREAMS_PER_BOX) continue;
+    const score = (n.phase === 'ready' ? 1000 : 0) + users.size;
+    if (score > bestScore) { best = n; bestScore = score; }
+  }
+  return best;
+}
+
+/**
+ * The streamer's node: their current one, else a box in their region with
+ * room, else a new one rented (unless there is only a failed one that has not
+ * had its pause). Using a node (warm-up, stream) also restarts its idle clock.
+ * Never throws.
+ */
+export function ensureNode(owner: string, region: PoolRegion = defaultRegion()): RelayNode | null {
   if (!relayEnabled()) return null;
   owner = owner.toLowerCase();
-  const id = byOwner.get(owner);
-  const existing = id ? nodes.get(id) : undefined;
-  if (existing && existing.phase !== 'failed' && existing.phase !== 'destroying') {
-    existing.lastUsedAt = Date.now();
+  const now = Date.now();
+  const a = assigned.get(owner);
+  const existing = a ? nodes.get(a.nodeId) : undefined;
+  if (a && existing && existing.phase !== 'failed' && existing.phase !== 'destroying') {
+    existing.lastUsedAt = now;
+    a.at = now;
     return existing;
   }
   // A failed node keeps its error visible for a while before we try again.
-  if (existing && existing.phase === 'failed' && Date.now() - existing.phaseAt < 60_000) return existing;
-  const n = newNode(owner);
+  if (existing && existing.phase === 'failed' && now - existing.phaseAt < 60_000) return existing;
+  const shared = shareableNode(region, owner, now);
+  if (shared) {
+    assigned.set(owner, { nodeId: shared.id, at: now });
+    shared.lastUsedAt = now;
+    log.info('sharing a box', { node: shared.id, owner, region, phase: shared.phase, users: usersOf(shared, now).size });
+    return shared;
+  }
+  const n = newNode(owner, region);
   nodes.set(n.id, n);
-  byOwner.set(owner, n.id);
+  assigned.set(owner, { nodeId: n.id, at: now });
   ensureTimer();
   busy.add(n.id);
   void rent(n)
@@ -794,25 +1196,35 @@ export function ensureNode(owner: string): RelayNode | null {
   return n;
 }
 
-/** The owner's READY node for a stream starting now, else null (and warm one up). */
-export async function relayNodeForStream(owner: string, premium: boolean): Promise<RelayNode | null> {
+/**
+ * The streamer's READY node for a stream starting now, else null (and warm
+ * one up). `ip`: where OBS connects from, for the region of a new box.
+ */
+export async function relayNodeForStream(owner: string, premium: boolean, ip?: string | null): Promise<RelayNode | null> {
   if (!isRelayEligible(owner, premium)) return null;
-  const n = ensureNode(owner);
+  const n = ensureNode(owner, streamerRegion(ip));
   return n && n.phase === 'ready' ? n : null;
 }
 
 // ── the box's callbacks ──────────────────────────────────────────────────────
 
 /** POST /gpu-relay/node/ready from the box: its setup is done. */
-export async function nodeReady(nodeId: string, token: string, encoder: string, note = ''): Promise<'ok' | 'unknown' | 'denied'> {
+export async function nodeReady(
+  nodeId: string, token: string, encoder: string, note = '', extra: { cache?: string; zerocopy?: boolean } = {},
+): Promise<'ok' | 'unknown' | 'denied'> {
   const n = nodes.get(nodeId);
   if (!n) return 'unknown';
   if (!verifyStreamSecret(token, n.tokenHash)) return 'denied';
   n.calledBack = true;
   n.encoder = /^(nvenc|x264)$/.test(encoder) ? encoder : 'x264';
+  n.cache = extra.cache && /^(none|hit|filled)$/.test(extra.cache) ? extra.cache : null;
   // Why the GPU encoder failed, when it did (the box's own test output).
   const why = note.replace(/[^\w .,:()/=-]/g, ' ').slice(0, 200).trim();
-  log.info('box reports ready', { node: n.id, gpu: n.gpu, encoder: n.encoder, ...(why ? { note: why } : {}) });
+  log.info('box reports ready', {
+    node: n.id, gpu: n.gpu, encoder: n.encoder, allGpu: extra.zerocopy === true,
+    setupSec: n.rentedAt ? Math.round((Date.now() - n.rentedAt) / 1000) : null,
+    ...(n.volume ? { volume: n.volume, cache: n.cache } : {}), ...(why ? { note: why } : {}),
+  });
   await persist(n);
   return 'ok';
 }
@@ -870,6 +1282,11 @@ export async function openRelayLeg(
   o: { owner: string; roomName: string; streamKey: string; offerSdp: string; kind?: RelayLegKind },
 ): Promise<RelayOpen> {
   if (n.phase !== 'ready' || !n.ip || !n.whipPort) return { ok: false };
+  // A full box: this stream goes direct (its encoders are all busy).
+  if (legsOf(n.id) >= config.GPU_RELAY_STREAMS_PER_BOX) {
+    log.info('box is full, stream goes direct', { node: n.id, owner: o.owner, streams: legsOf(n.id) });
+    return { ok: false };
+  }
   const rid = randomBytes(18).toString('base64url');
   legs.set(rid, {
     rid, nodeId: n.id, owner: o.owner, roomName: o.roomName, streamKey: o.streamKey, kind: o.kind ?? 'template',
@@ -941,6 +1358,7 @@ export function adoptRelayLeg(l: {
   if (!nodes.has(l.nodeId) || legs.has(l.rid)) return false;
   const now = Date.now();
   legs.set(l.rid, { ...l, kind: l.kind ?? 'template', ingressResourceUrl: null, encoder: null, createdAt: now, publishedAt: now });
+  assigned.set(l.owner.toLowerCase(), { nodeId: l.nodeId, at: now });
   return true;
 }
 
@@ -1030,6 +1448,13 @@ export async function relayPublish(rid: string, token: string, offerSdp: string,
     node.encoder = encoder;
   }
   node.lastUsedAt = Date.now();
+  // A home whose box carries a stream is a good home.
+  const home = leg.publishedAt === null && node.home !== null ? homes.get(node.home) : undefined;
+  if (home) {
+    home.lastUsedAt = node.lastUsedAt;
+    home.failures = 0;
+    void saveHome(home);
+  }
   leg.publishedAt ??= node.lastUsedAt;
   // The box carried a stream: earlier failures are forgiven.
   node.strikes = 0;
@@ -1071,13 +1496,15 @@ export interface RelayStatus {
   error: string | null;
   /** Minutes until an unused ready node is switched off. */
   idleMinutesLeft: number | null;
+  /** Where the box is (eu, us, asia; 'any' without regions). */
+  region: PoolRegion | null;
 }
 
 export async function getRelayStatus(owner: string): Promise<RelayStatus> {
   owner = owner.toLowerCase();
   const base: RelayStatus = {
     enabled: relayEnabled(), eligible: false, state: 'off', since: null,
-    gpu: null, location: null, encoder: null, error: null, idleMinutesLeft: null,
+    gpu: null, location: null, encoder: null, error: null, idleMinutesLeft: null, region: null,
   };
   if (!base.enabled) return base;
   let premium = false;
@@ -1086,10 +1513,11 @@ export async function getRelayStatus(owner: string): Promise<RelayStatus> {
   }
   base.eligible = isRelayEligible(owner, premium);
   if (!base.eligible) return base;
-  const id = byOwner.get(owner);
-  const n = id ? nodes.get(id) : undefined;
+  const a = assigned.get(owner);
+  const n = a ? nodes.get(a.nodeId) : undefined;
   if (!n || n.phase === 'destroying') return { ...base, state: 'idle' };
-  const live = legsOf(n.id) > 0;
+  let live = false;
+  for (const l of legs.values()) if (l.nodeId === n.id && l.owner.toLowerCase() === owner) live = true;
   const state: RelayState = n.phase === 'failed' ? 'failed'
     : n.phase === 'ready' ? (live ? 'live' : 'ready')
       : 'starting';
@@ -1105,15 +1533,16 @@ export async function getRelayStatus(owner: string): Promise<RelayStatus> {
     encoder: n.encoder,
     error: n.phase === 'failed' ? n.error : null,
     idleMinutesLeft: idleLeft,
+    region: n.region,
   };
 }
 
-/** POST /gpu-relay/warm: the streamer is about to go live. */
-export async function warmRelay(owner: string): Promise<RelayStatus> {
+/** POST /gpu-relay/warm: the streamer is about to go live (`ip`: where they are, for the region). */
+export async function warmRelay(owner: string, ip?: string | null): Promise<RelayStatus> {
   owner = owner.toLowerCase();
   const status = await getRelayStatus(owner);
   if (!status.eligible) return status;
-  ensureNode(owner);
+  ensureNode(owner, streamerRegion(ip));
   return getRelayStatus(owner);
 }
 
@@ -1134,6 +1563,7 @@ export async function startGpuRelay(): Promise<void> {
       const n: RelayNode = {
         ...rest, unreachableSince: rest.unreachableSince ?? null, rttMs: rest.rttMs ?? null,
         lostChecks: rest.lostChecks ?? 0, id: _id, pubPass, token: null, lastCheckAt: 0,
+        region: rest.region ?? defaultRegion(), home: rest.home ?? null, volume: rest.volume ?? null, cache: rest.cache ?? null,
       };
       // Caught mid-rent: the box may or may not exist; if it does, the stray
       // sweep below destroys it. A box we can no longer talk to is replaced.
@@ -1142,7 +1572,7 @@ export async function startGpuRelay(): Promise<void> {
       if (n.phase === 'renting') setPhase(n, 'failed', 'restart');
       else if (!pubPass && n.instanceId !== null) setPhase(n, 'destroying', 'restart');
       nodes.set(n.id, n);
-      if (n.phase !== 'destroying') byOwner.set(n.owner, n.id);
+      if (n.phase !== 'destroying') assigned.set(n.owner, { nodeId: n.id, at: Date.now() });
       // A ready node gets a full idle period after the restart.
       if (n.phase === 'ready') n.lastUsedAt = Date.now();
     }
@@ -1150,6 +1580,11 @@ export async function startGpuRelay(): Promise<void> {
     log.warn('loading node records failed', err);
   }
   nodesLoaded = true;
+  try {
+    for (const h of (await (await homeCollection())?.find({}).toArray()) ?? []) homes.set(h._id, h);
+  } catch (err) {
+    log.warn('loading home records failed', err);
+  }
   try {
     const since = Date.now() - DAY_MS;
     const col = await rentCollection();
@@ -1162,7 +1597,8 @@ export async function startGpuRelay(): Promise<void> {
   await sweepStrays();
   ensureTimer();
   log.info('started', {
-    mode: config.GPU_RELAY_MODE, nodes: nodes.size, publicBase: relayPublicBase(),
+    mode: config.GPU_RELAY_MODE, nodes: nodes.size, homes: homes.size, publicBase: relayPublicBase(),
+    regions: regionsOn() ? config.GPU_RELAY_REGIONS.map((r) => r.region).join(',') : 'any',
     spentLastDayUsd: Math.round(spentLastDayUsd() * 100) / 100,
   });
 }
@@ -1170,7 +1606,8 @@ export async function startGpuRelay(): Promise<void> {
 // ── test hooks ───────────────────────────────────────────────────────────────
 
 export function _resetGpuRelayForTests(): void {
-  nodes.clear(); byOwner.clear(); legs.clear(); badMachines.clear(); busy.clear(); rents.clear();
+  nodes.clear(); assigned.clear(); legs.clear(); badMachines.clear(); busy.clear(); rents.clear(); homes.clear();
+  homeCol = null;
   lastStraySweep = 0;
   nodesLoaded = false;
   pingImpl = systemPing;
@@ -1192,6 +1629,24 @@ export function _nodesForTests(): RelayNode[] {
 
 export function _legsForTests(): RelayLeg[] {
   return [...legs.values()];
+}
+
+export function _homesForTests(): Home[] {
+  return [...homes.values()];
+}
+
+export function _putHomeForTests(h: Partial<Home> & Pick<Home, '_id' | 'region'>): Home {
+  const now = Date.now();
+  const home: Home = {
+    volumeId: null, name: homeVolumeName(h._id), sizeGb: 8, usdGbMonth: 0.2, gpu: 'RTX 3060', location: '',
+    createdAt: now, lastUsedAt: now, misses: 0, failures: 0, ...h,
+  };
+  homes.set(home._id, home);
+  return home;
+}
+
+export async function _sweepForTests(now?: number): Promise<void> {
+  await sweepStrays(now);
 }
 
 /** Wait for in-flight rents to settle (tests). */

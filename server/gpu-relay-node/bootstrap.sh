@@ -4,12 +4,18 @@
 # started watchdog.sh (the box destroys itself once the API lets it go).
 #
 # Installs MediaMTX and ffmpeg (pinned versions, sha256-checked), builds the
-# NVENC fix for multi-GPU hosts (nvenc_onegpu.c), tests the GPU encoder,
-# starts MediaMTX and tells the API the box is ready.
+# NVENC fix for multi-GPU hosts (nvenc_onegpu.c), tests the GPU encoder and
+# the all-GPU path (decode, scale, encode without leaving the GPU), starts
+# MediaMTX and tells the API the box is ready.
+#
+# On a home machine RELAY_CACHE_DIR is our volume: the binaries an earlier box
+# installed are taken from there (by the pinned hash they were made from), and
+# what this box has to download is put there for the next one.
 #
 # From the instance env: RELAY_NODE_ID, RELAY_NODE_TOKEN, RELAY_PUB_USER,
-# RELAY_PUB_PASS, RELAY_PUBLIC_BASE, RELAY_VIDEO_KBPS; from vast:
-# PUBLIC_IPADDR, VAST_TCP_PORT_70001, VAST_UDP_PORT_70000 (identity ports).
+# RELAY_PUB_PASS, RELAY_PUBLIC_BASE, RELAY_VIDEO_KBPS, RELAY_CACHE_DIR
+# (optional); from vast: PUBLIC_IPADDR, VAST_TCP_PORT_70001,
+# VAST_UDP_PORT_70000 (identity ports).
 set -u
 log() { echo "[$(date -u +%H:%M:%S)] $*"; }
 log "relay setup for node ${RELAY_NODE_ID:-?}"
@@ -20,7 +26,8 @@ MTX_SHA256=654fefeaefacec7af6b439ab918cddef24189111a50a6df23ee29aa0c0c31d13
 FFMPEG_URL=https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-gpl-8.1.tar.xz
 FFMPEG_SHA256=3bd3f0fbc19de29dc1ab395ca8539cd4f202d6a95be6a7ff7a8e2ddb966f92da
 
-R=/opt/relay
+R=${RELAY_DIR:-/opt/relay}
+BIN=${RELAY_BIN_DIR:-/usr/local/bin}
 HTTP_PORT=${VAST_TCP_PORT_70001:-}
 UDP_PORT=${VAST_UDP_PORT_70000:-}
 if [ -z "$HTTP_PORT" ] || [ -z "$UDP_PORT" ] || [ -z "${PUBLIC_IPADDR:-}" ]; then
@@ -36,20 +43,52 @@ fetch() { # url sha256 file
   return 1
 }
 
-if [ ! -x $R/mediamtx ]; then
+# The volume of a home machine, when there is one we can write to.
+C=${RELAY_CACHE_DIR:-}
+if [ -n "$C" ] && mkdir -p "$C" 2>/dev/null && [ -w "$C" ]; then :; else C=''; fi
+OS=$(. /etc/os-release 2>/dev/null; echo "${VERSION_CODENAME:-os}")
+MISSES=0
+# from_cache NAME DEST: copy the volume's NAME to DEST; false when it has none.
+from_cache() { [ -n "$C" ] && [ -s "$C/$1" ] && cp "$C/$1" "$2" && chmod 755 "$2"; }
+# to_cache SRC NAME: keep SRC on the volume as NAME, dropping older versions of it.
+to_cache() {
+  [ -n "$C" ] || return 0
+  MISSES=$((MISSES + 1))
+  rm -f "$C/${2%%-*}"-*
+  cp "$1" "$C/$2.tmp" && mv "$C/$2.tmp" "$C/$2" || rm -f "$C/$2.tmp"
+}
+
+if [ ! -x $R/mediamtx ] && ! from_cache "mediamtx-$MTX_SHA256" $R/mediamtx; then
   fetch "$MTX_URL" "$MTX_SHA256" mediamtx.tar.gz && tar xzf mediamtx.tar.gz mediamtx && rm -f mediamtx.tar.gz \
     || { log "MediaMTX install failed"; exit 1; }
+  to_cache $R/mediamtx "mediamtx-$MTX_SHA256"
 fi
-if [ ! -x /usr/local/bin/ffmpeg ]; then
+if [ ! -x "$BIN/ffmpeg" ] && ! from_cache "ffmpeg-$FFMPEG_SHA256" "$BIN/ffmpeg"; then
   fetch "$FFMPEG_URL" "$FFMPEG_SHA256" ffmpeg.tar.xz \
-    && tar xJf ffmpeg.tar.xz --strip-components=2 -C /usr/local/bin --wildcards '*/bin/ffmpeg' && rm -f ffmpeg.tar.xz \
+    && tar xJf ffmpeg.tar.xz --strip-components=2 -C "$BIN" --wildcards '*/bin/ffmpeg' && rm -f ffmpeg.tar.xz \
     || { log "ffmpeg install failed"; exit 1; }
+  to_cache "$BIN/ffmpeg" "ffmpeg-$FFMPEG_SHA256"
 fi
 for f in nvenc_onegpu.c transcode.sh; do
   curl -fsS --max-time 30 "$RELAY_PUBLIC_BASE/gpu-relay/node/$f" -o "$R/$f" || { log "fetch of $f failed"; exit 1; }
 done
 chmod 755 $R/transcode.sh
-gcc -shared -fPIC -O2 -o $R/libnvenc_onegpu.so $R/nvenc_onegpu.c -ldl || log "NVENC fix did not build"
+# The NVENC fix, built once per version of its source (gcc only when needed).
+SHIM_KEY="nvencfix-$OS-$(sha256sum $R/nvenc_onegpu.c | cut -c1-16).so"
+if ! from_cache "$SHIM_KEY" $R/libnvenc_onegpu.so; then
+  if ! command -v gcc >/dev/null; then
+    { [ -n "$C" ] && ls "$C/apt-build-$OS"/*.deb >/dev/null 2>&1 && dpkg -i "$C/apt-build-$OS"/*.deb >/dev/null 2>&1; } \
+      || { apt-get update -qq && apt-get install -y -qq --no-install-recommends gcc libc6-dev >/dev/null; } \
+      || log "no compiler for the NVENC fix"
+  fi
+  gcc -shared -fPIC -O2 -o $R/libnvenc_onegpu.so $R/nvenc_onegpu.c -ldl && to_cache $R/libnvenc_onegpu.so "$SHIM_KEY" \
+    || log "NVENC fix did not build"
+fi
+# What the volume did for this box: none (no volume), hit (everything from
+# it), filled (it was missing something, now it has it).
+CACHE=none
+if [ -n "$C" ]; then if [ "$MISSES" = 0 ]; then CACHE=hit; else CACHE=filled; fi; fi
+log "volume cache: $CACHE"
 
 # GPU encoder: with the multi-GPU fix, then without; else x264 on the CPU.
 nvenc_ok() {  # $1: where its errors go
@@ -64,6 +103,23 @@ elif nvenc_ok $R/nvenc-test-plain.err; then
   ENCODER=nvenc
 fi
 log "encoder: $ENCODER (multi-GPU fix: $SHIM)"
+
+# The all-GPU path: decode, scale and encode without the frames leaving the
+# GPU (no copies through the CPU, so one box carries more streams). Tested on
+# a real clip; when it fails, transcode.sh decodes the old way.
+zerocopy_ok() {
+  ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=1920x1080:rate=30 -t 1 \
+    -c:v h264_nvenc -preset p4 -y $R/zc-test.mp4 >/dev/null 2>&1 \
+  && ffmpeg -hide_banner -loglevel error -hwaccel cuda -hwaccel_output_format cuda -i $R/zc-test.mp4 \
+    -vf "scale_cuda=w=-2:h='min(ih,720)'" -c:v h264_nvenc -preset p4 -tune ll -forced-idr 1 -spatial-aq 1 \
+    -f null - >/dev/null 2>$R/zc-test.err
+}
+ZEROCOPY=0
+if [ "$ENCODER" = nvenc ]; then
+  if [ "$SHIM" = 1 ]; then LD_PRELOAD=$R/libnvenc_onegpu.so zerocopy_ok && ZEROCOPY=1; else zerocopy_ok && ZEROCOPY=1; fi
+  rm -f $R/zc-test.mp4
+fi
+log "all-GPU path: $ZEROCOPY"
 # Why NVENC failed, for the API's log: JSON-safe characters only.
 NOTE=''
 if [ "$ENCODER" != nvenc ]; then
@@ -80,6 +136,7 @@ umask 077
   printf 'RELAY_VIDEO_KBPS=%q\n' "${RELAY_VIDEO_KBPS:-6000}"
   printf 'RELAY_ENCODER=%q\n' "$ENCODER"
   printf 'RELAY_SHIM=%q\n' "$SHIM"
+  printf 'RELAY_ZEROCOPY=%q\n' "$ZEROCOPY"
 } > $R/env
 cat > $R/mediamtx.yml <<EOF
 logLevel: info
@@ -133,7 +190,7 @@ done
 for i in $(seq 1 60); do
   code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST \
     -H "Authorization: Bearer $RELAY_NODE_TOKEN" -H 'Content-Type: application/json' \
-    -d "{\"node\":\"$RELAY_NODE_ID\",\"encoder\":\"$ENCODER\",\"note\":\"$NOTE\"}" \
+    -d "{\"node\":\"$RELAY_NODE_ID\",\"encoder\":\"$ENCODER\",\"note\":\"$NOTE\",\"cache\":\"$CACHE\",\"zerocopy\":$ZEROCOPY}" \
     "$RELAY_PUBLIC_BASE/gpu-relay/node/ready")
   if [ "$code" = 200 ]; then log "ready (http $HTTP_PORT, udp $UDP_PORT)"; break; fi
   if [ "$code" = 401 ] || [ "$code" = 404 ]; then log "the API does not know this box ($code)"; break; fi

@@ -154,7 +154,7 @@ describe('GPU relay path', () => {
     const t = await makeTemplate();
     const r = await hs.startHeadlessStream(t, 'v=0 obs');
     expect(r.ok).toBe(true);
-    expect(relay.relayNodeForStream).toHaveBeenCalledWith('alice', false);
+    expect(relay.relayNodeForStream).toHaveBeenCalledWith('alice', false, undefined);
     expect(relay.openRelayLeg).not.toHaveBeenCalled();
     expect(fetchMock).toHaveBeenCalledWith(expect.stringMatching(/^http:\/\/127\.0\.0\.1:8086\/w\/LKKEY/), expect.objectContaining({ method: 'POST' }));
     expect(hs.getHeadlessStatus(t._id.toHexString())?.relayed).toBe(false);

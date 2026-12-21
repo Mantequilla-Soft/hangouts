@@ -559,9 +559,40 @@ encodes it again on the GPU (NVENC; x264 on boxes with 8+ cores when the GPU
 encoder does not work) at a steady bitrate. OBS keeps its settings and still
 talks WHIP to `${PUBLIC_WHIP_BASE}/<owner>/<slug>`.
 
+- Streamers share boxes: a running (or booting) box in the streamer's region with
+  fewer than `GPU_RELAY_STREAMS_PER_BOX` streamers on it is used before a new one
+  is rented, ready boxes first, then the fullest. A stream that finds its box
+  full goes straight to the ingress.
+- Regions (`GPU_RELAY_REGIONS`, e.g. `eu:180,us:90,asia:320`): boxes are rented
+  near the streamer, each region with its own round-trip limit from the API.
+  The streamer's region comes from their address (the warm-up call, or OBS's
+  connect), looked up in the regional internet registries' public delegation
+  files, which the API downloads weekly (nothing about the streamer is sent
+  anywhere). The Americas are `us`, Asia and Oceania `asia`, everything else
+  `eu`; an unknown address gets the first region listed. No boxes in China.
+  Within the pinged offers, 100 ms of round trip weighs like USD 0.03 an hour.
+- Home machines (`GPU_RELAY_HOMES`, e.g. `eu:2,us:2,asia:1`): on a few good
+  machines per region the API keeps a small vast volume (`GPU_RELAY_HOME_GB`)
+  with the box's packages and binaries, so a box rented there skips the
+  downloads. Homes with a free GPU come first. A region with fewer homes than
+  wanted makes the next machine a home when its volume storage costs at most
+  `GPU_RELAY_HOME_MAX_USD_GB_MONTH` and its host is reliable (the volume is made
+  with the box; if vast refuses that, the box is rented without it). Homes are
+  kept in `gpu-relay-homes`. Every 10 minutes the API checks vast's list of our
+  volumes (named `<label>_home_<machine id>`, dashes as underscores): a home
+  that failed twice, had no free GPU 20 times in a row when needed, went unused
+  for `GPU_RELAY_HOME_IDLE_DAYS`, or is more than its region wants is given up
+  and its volume deleted, never while a box uses it. A volume costs storage all
+  the time, with or without a box.
+- On the GPU the frames do not leave it: the box decodes (NVDEC), caps the
+  height at 1080 (`scale_cuda`) and encodes (NVENC) in GPU memory, with real
+  IDR keyframes every 2 s and spatial adaptive quantisation. The box tests this
+  path at setup; a stream it fails for gets the old path (frames copied through
+  the CPU).
+
 - A box is rented when the client asks for it (`POST /gpu-relay/warm`, e.g. when
   the streamer opens the OBS dialog or the dock) or when OBS connects. Booting takes
-  about five minutes. A stream that starts before the box is ready, or while it
+  about five minutes, about a minute on a home machine. A stream that starts before the box is ready, or while it
   fails, goes straight to the ingress as before and stays that way until OBS
   reconnects.
 - The studio's OBS source uses the same box. For an eligible host,
@@ -723,6 +754,10 @@ value). Required ones have no default.
 | `GPU_RELAY_COUNTRIES` | empty | Comma list of ISO country codes for offers; empty = anywhere. |
 | `GPU_RELAY_MAX_RTT_MS` | `0` | Round trip from the API to a box; offers and booted boxes farther away are skipped. `0` = no limit. |
 | `GPU_RELAY_VIDEO_KBPS` | `6000` | Video bitrate the box sends on. |
+| `GPU_RELAY_STREAMS_PER_BOX` | `4` | Streamers who share one box (1 to 8). |
+| `GPU_RELAY_REGIONS` | empty | Regions to rent in with each one's round-trip limit in ms (`eu:180,us:90,asia:320`; `0` = no limit). Empty = one pool anywhere, with `GPU_RELAY_MAX_RTT_MS`. `GPU_RELAY_COUNTRIES`, when set, still applies on top. |
+| `GPU_RELAY_HOMES` | empty | Home machines to keep per region (`eu:2,us:2,asia:1`); each holds a small vast volume so boxes there start fast. Needs `GPU_RELAY_REGIONS`. Empty = no volumes (existing ones are deleted). |
+| `GPU_RELAY_HOME_GB`, `GPU_RELAY_HOME_MAX_USD_GB_MONTH`, `GPU_RELAY_HOME_IDLE_DAYS` | `8`, `0.25`, `14` | Size of a home's volume (fixed once made); the most its storage may cost (USD per GB per month); days unused before a home is given up. |
 | `GPU_RELAY_PUBLIC_BASE` | empty (`PUBLIC_WHIP_BASE` without `/whip`) | Base URL the boxes reach this API on. |
 | `GPU_RELAY_LABEL` | `hangouts-relay` | Label prefix of this server's boxes (3 to 32 of `a-z 0-9 -`). Give each server its own when several share one vast.ai account. |
 | `POINTS_API_URL`, `POINTS_INTERNAL_SECRET` | | 3Speak Points are the checker's: its base URL and the shared secret (header `x-points-internal`) for its `/points/internal/*` routes, the proxied points routes, and the checker's calls to `/points-live/*` here. Either empty: earnings wait in `points-earn-outbox`, spends answer 503. |

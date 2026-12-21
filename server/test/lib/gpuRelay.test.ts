@@ -8,15 +8,24 @@ const fake = vi.hoisted(() => ({
   destroyed: [] as number[],
   next: 1000,
   searchFails: false,
+  /** Searches as vast got them. */
+  queries: [] as Record<string, unknown>[],
+  volumes: [] as Record<string, unknown>[],
+  deletedVolumes: [] as number[],
+  /** vast refuses rents that carry a volume. */
+  volumeFails: false,
 }));
 
 vi.mock('../../src/lib/vastClient.js', () => ({
   VastError: class VastError extends Error {},
-  searchOffers: vi.fn(async () => {
+  searchOffers: vi.fn(async (q: Record<string, unknown>) => {
     if (fake.searchFails) throw new Error('down');
-    return fake.offers.map((o) => ({ ...o }));
+    fake.queries.push(q);
+    const only = (q.machine_id as { in?: number[] } | undefined)?.in;
+    return fake.offers.filter((o) => !only || only.includes(o.machine_id as number)).map((o) => ({ ...o }));
   }),
   createInstance: vi.fn(async (offerId: number, opts: Record<string, unknown>) => {
+    if (fake.volumeFails && opts.volume) throw new Error('volume_info: bad request');
     const id = ++fake.next;
     fake.created.push({ offerId, opts });
     fake.instances.set(id, { id, label: opts.label, actual_status: 'loading', status_msg: '', public_ipaddr: null, ports: null });
@@ -25,6 +34,12 @@ vi.mock('../../src/lib/vastClient.js', () => ({
   showInstance: vi.fn(async (id: number) => (fake.instances.has(id) ? { ...fake.instances.get(id) } : null)),
   listInstances: vi.fn(async () => [...fake.instances.values()].map((i) => ({ ...i }))),
   destroyInstance: vi.fn(async (id: number) => { fake.destroyed.push(id); fake.instances.delete(id); return true; }),
+  listVolumes: vi.fn(async () => fake.volumes.map((v) => ({ ...v }))),
+  deleteVolume: vi.fn(async (id: number) => {
+    fake.deletedVolumes.push(id);
+    fake.volumes = fake.volumes.filter((v) => v.id !== id);
+    return true;
+  }),
 }));
 
 vi.mock('../../src/lib/users.js', () => ({
@@ -36,6 +51,7 @@ vi.mock('../../src/lib/users.js', () => ({
 import * as gr from '../../src/lib/gpuRelay.js';
 import * as vast from '../../src/lib/vastClient.js';
 import { config } from '../../src/config.js';
+import { _setRegionTableForTests, parseDelegations } from '../../src/lib/relayRegions.js';
 
 const saved = { ...config };
 const fetchMock = vi.fn();
@@ -85,9 +101,14 @@ beforeEach(() => {
     GPU_RELAY_IDLE_MIN: 10, GPU_RELAY_BOOT_TIMEOUT_MIN: 6, GPU_RELAY_MAX_HOURS: 6,
     GPU_RELAY_PUBLIC_BASE: '', PUBLIC_WHIP_BASE: 'https://live.example/whip', GPU_RELAY_LABEL: 'hangouts-relay',
     GPU_RELAY_MAX_RTT_MS: 0, GPU_RELAY_MAX_BOXES: 3, GPU_RELAY_MAX_USD_DAY: 5, GPU_RELAY_MAX_RENTS_PER_DAY: 12,
+    GPU_RELAY_STREAMS_PER_BOX: 4, GPU_RELAY_REGIONS: [], GPU_RELAY_HOMES: {}, GPU_RELAY_HOME_GB: 8,
+    GPU_RELAY_HOME_MAX_USD_GB_MONTH: 0.25, GPU_RELAY_HOME_IDLE_DAYS: 14,
   });
+  // No registry downloads in tests.
+  _setRegionTableForTests(null);
   fake.offers = [offer()];
   fake.instances.clear(); fake.created.length = 0; fake.destroyed.length = 0; fake.searchFails = false;
+  fake.queries.length = 0; fake.volumes = []; fake.deletedVolumes.length = 0; fake.volumeFails = false;
   fetchMock.mockReset();
   fetchMock.mockImplementation(async (url: string, init?: { method?: string }) => {
     const u = String(url);
@@ -520,7 +541,7 @@ describe('money guards', () => {
   const PROBE = 'http://192.0.2.37:38921/';
 
   it('at most GPU_RELAY_MAX_BOXES boxes at once: the next streamer goes direct, nothing is rented for them', async () => {
-    Object.assign(config, { GPU_RELAY_MAX_BOXES: 1, GPU_RELAY_USERS: new Set(['badadib', 'alice']) });
+    Object.assign(config, { GPU_RELAY_MAX_BOXES: 1, GPU_RELAY_STREAMS_PER_BOX: 1, GPU_RELAY_USERS: new Set(['badadib', 'alice']) });
     gr.ensureNode('badadib');
     await gr._settleForTests();
     const alice = gr.ensureNode('alice')!;
@@ -532,7 +553,7 @@ describe('money guards', () => {
   });
 
   it('two streamers starting at the same moment do not both get the last place', async () => {
-    Object.assign(config, { GPU_RELAY_MAX_BOXES: 1, GPU_RELAY_USERS: new Set(['badadib', 'alice']) });
+    Object.assign(config, { GPU_RELAY_MAX_BOXES: 1, GPU_RELAY_STREAMS_PER_BOX: 1, GPU_RELAY_USERS: new Set(['badadib', 'alice']) });
     gr.ensureNode('badadib');
     gr.ensureNode('alice');
     await gr._settleForTests();
@@ -541,7 +562,7 @@ describe('money guards', () => {
 
   it('no new box once the last 24 hours cost GPU_RELAY_MAX_USD_DAY; a box carrying a stream carries on', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
-    Object.assign(config, { GPU_RELAY_MAX_USD_DAY: 0.05, GPU_RELAY_USERS: new Set(['badadib', 'alice']) });
+    Object.assign(config, { GPU_RELAY_MAX_USD_DAY: 0.05, GPU_RELAY_STREAMS_PER_BOX: 1, GPU_RELAY_USERS: new Set(['badadib', 'alice']) });
     const n = await readyNode();
     await gr.openRelayLeg(n, { owner: 'badadib', roomName: 'r1', streamKey: 'LKKEY', offerSdp: 'v=0' });
     vi.setSystemTime(Date.now() + 50 * 60_000);
@@ -731,5 +752,315 @@ describe('start', () => {
     fake.instances.set(1, { id: 1, label: 'hangouts-relay:ghost1' });
     await gr.startGpuRelay();
     expect(fake.destroyed).toEqual([]);
+  });
+});
+
+describe('shared boxes', () => {
+  beforeEach(() => {
+    Object.assign(config, { GPU_RELAY_USERS: new Set(['badadib', 'alice', 'bob']) });
+  });
+
+  it('a second streamer gets the running box instead of a new one, up to GPU_RELAY_STREAMS_PER_BOX streamers', async () => {
+    Object.assign(config, { GPU_RELAY_STREAMS_PER_BOX: 2 });
+    fake.offers = [offer(), offer({ id: 2, machine_id: 22 })];
+    const n = await readyNode('badadib');
+    expect(gr.ensureNode('alice')).toBe(n);
+    expect(fake.created).toHaveLength(1);
+    const third = gr.ensureNode('bob')!;
+    await gr._settleForTests();
+    expect(third).not.toBe(n);
+    expect(fake.created).toHaveLength(2);
+    // The streamers who are on it keep it.
+    expect(gr.ensureNode('alice')).toBe(n);
+    expect(gr.ensureNode('badadib')).toBe(n);
+  });
+
+  it('a box still booting is shared too: the second streamer does not rent a box of their own', async () => {
+    const n = gr.ensureNode('badadib')!;
+    await gr._settleForTests();
+    expect(n.phase).toBe('booting');
+    expect(gr.ensureNode('alice')).toBe(n);
+    expect(fake.created).toHaveLength(1);
+  });
+
+  it('each streamer sees their own state on a shared box: live only with their own stream through it', async () => {
+    const n = await readyNode('badadib');
+    gr.ensureNode('alice');
+    const r = await gr.openRelayLeg(n, { owner: 'badadib', roomName: 'r1', streamKey: 'LKKEY', offerSdp: 'v=0' });
+    expect(r.ok).toBe(true);
+    expect((await gr.getRelayStatus('badadib')).state).toBe('live');
+    expect((await gr.getRelayStatus('alice')).state).toBe('ready');
+    expect((await gr.getRelayStatus('bob')).state).toBe('idle');
+  });
+
+  it('a full box sends the next stream straight to the ingress', async () => {
+    Object.assign(config, { GPU_RELAY_STREAMS_PER_BOX: 2 });
+    const n = await readyNode('badadib');
+    const open = (owner: string, room: string) => gr.openRelayLeg(n, { owner, roomName: room, streamKey: 'LKKEY', offerSdp: 'v=0' });
+    expect((await open('badadib', 'r1')).ok).toBe(true);
+    expect((await open('alice', 'r2')).ok).toBe(true);
+    expect((await open('bob', 'r3')).ok).toBe(false);
+    expect(gr._legsForTests()).toHaveLength(2);
+    // A full box is not offered to anyone new.
+    const other = gr.ensureNode('bob')!;
+    expect(other).not.toBe(n);
+  });
+
+  it('a shared box stays while any of its streamers has a stream on it', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const n = await readyNode('badadib');
+    gr.ensureNode('alice');
+    await gr.openRelayLeg(n, { owner: 'alice', roomName: 'r2', streamKey: 'LKKEY', offerSdp: 'v=0' });
+    vi.setSystemTime(Date.now() + 30 * 60_000);
+    await gr._tickForTests();
+    expect(n.phase).toBe('ready');
+    expect(fake.destroyed).toEqual([]);
+  });
+
+  it('a stream adopted after a restart puts its streamer back on the box', async () => {
+    const n = await readyNode('badadib');
+    expect(gr.adoptRelayLeg({ rid: 'R'.repeat(24), nodeId: n.id, owner: 'alice', roomName: 'r2', streamKey: 'K' })).toBe(true);
+    expect((await gr.getRelayStatus('alice')).state).toBe('live');
+  });
+});
+
+describe('regions', () => {
+  const TABLE = parseDelegations([
+    'arin|US|ipv4|198.51.100.0|256|20100101|allocated|x\n',
+    'ripencc|DE|ipv4|203.0.113.0|256|20100101|allocated|x\n',
+    'apnic|JP|ipv4|192.0.2.0|128|20100101|assigned|x\napnic|JP|ipv6|2001:db8::|32|20100101|allocated|x\n',
+  ]);
+
+  beforeEach(() => {
+    _setRegionTableForTests(TABLE);
+    Object.assign(config, {
+      GPU_RELAY_USERS: new Set(['badadib', 'alice']),
+      GPU_RELAY_REGIONS: [{ region: 'eu', maxRttMs: 0 }, { region: 'us', maxRttMs: 0 }, { region: 'asia', maxRttMs: 0 }],
+    });
+    fake.offers = [
+      offer({ id: 1, machine_id: 11, geolocation: 'France, FR' }),
+      offer({ id: 2, machine_id: 22, geolocation: 'Texas, US', dph_total: 0.09 }),
+      offer({ id: 3, machine_id: 33, geolocation: 'Japan, JP', dph_total: 0.1 }),
+      offer({ id: 4, machine_id: 44, geolocation: 'China, CN', dph_total: 0.01 }),
+    ];
+  });
+
+  it('rents near the streamer: their address gives the region, the search asks for its countries', async () => {
+    await gr.warmRelay('badadib', '198.51.100.7');
+    await gr._settleForTests();
+    expect(fake.created[0].offerId).toBe(2);
+    expect(gr._nodesForTests()[0].region).toBe('us');
+    const geo = fake.queries[0].geolocation as { in: string[] };
+    expect(geo.in).toContain('US');
+    expect(geo.in).not.toContain('FR');
+    expect((await gr.getRelayStatus('badadib')).region).toBe('us');
+  });
+
+  it('europe is everything that is not the americas or asia; no boxes in China; IPv6 and mapped addresses work', async () => {
+    await gr.warmRelay('badadib', '::ffff:203.0.113.9');
+    await gr._settleForTests();
+    expect(fake.created[0].offerId).toBe(1);
+    const geo = fake.queries[0].geolocation as { notin: string[] };
+    expect(geo.notin).toEqual(expect.arrayContaining(['US', 'JP', 'CN']));
+    expect(geo.notin).not.toContain('FR');
+    await gr.warmRelay('alice', '2001:db8:1::5');
+    await gr._settleForTests();
+    expect(fake.created[1].offerId).toBe(3);
+    expect(fake.created.map((c) => c.offerId)).not.toContain(4);
+  });
+
+  it('an address nobody knows, or a region we do not rent in, gets the first region listed', async () => {
+    Object.assign(config, { GPU_RELAY_REGIONS: [{ region: 'eu', maxRttMs: 0 }, { region: 'us', maxRttMs: 0 }] });
+    expect(gr.streamerRegion('10.1.2.3')).toBe('eu');
+    expect(gr.streamerRegion('192.0.2.9')).toBe('eu');
+    expect(gr.streamerRegion(undefined)).toBe('eu');
+    expect(gr.streamerRegion('198.51.100.1')).toBe('us');
+    Object.assign(config, { GPU_RELAY_REGIONS: [] });
+    expect(gr.streamerRegion('198.51.100.1')).toBe('any');
+  });
+
+  it('streamers share only boxes in their own region', async () => {
+    await gr.warmRelay('badadib', '198.51.100.7');
+    await gr._settleForTests();
+    await gr.warmRelay('alice', '203.0.113.9');
+    await gr._settleForTests();
+    expect(fake.created.map((c) => c.offerId)).toEqual([2, 1]);
+  });
+
+  it('each region has its own round-trip limit; the pinged offers go by price plus round trip', async () => {
+    Object.assign(config, { GPU_RELAY_REGIONS: [{ region: 'eu', maxRttMs: 60 }] });
+    fake.offers = [
+      offer({ id: 1, machine_id: 11, dph_total: 0.07, public_ipaddr: '198.18.0.1' }),
+      offer({ id: 2, machine_id: 22, dph_total: 0.08, public_ipaddr: '198.18.0.2' }),
+      offer({ id: 3, machine_id: 33, dph_total: 0.06, public_ipaddr: '198.18.0.3' }),
+    ];
+    const rtt: Record<string, number> = { '198.18.0.1': 50, '198.18.0.2': 5, '198.18.0.3': 90 };
+    gr._setPingForTests(async (ip) => rtt[ip] ?? null);
+    gr.ensureNode('badadib');
+    await gr._settleForTests();
+    // 3 is too far; 2 costs a cent more than 1 but is 45 ms closer (worth 1.35 cents).
+    expect(fake.created[0].offerId).toBe(2);
+  });
+});
+
+describe('home machines', () => {
+  const homeOffer = (over: Record<string, unknown> = {}) => offer({
+    avail_vol_ask_id: 500, avail_vol_dph: 0.2 / 730, avail_vol_size: 200, reliability2: 0.995, ...over,
+  });
+
+  beforeEach(() => {
+    Object.assign(config, {
+      GPU_RELAY_USERS: new Set(['badadib', 'alice']),
+      GPU_RELAY_REGIONS: [{ region: 'eu', maxRttMs: 0 }], GPU_RELAY_HOMES: { eu: 1 },
+    });
+    fake.offers = [homeOffer()];
+  });
+
+  async function makeHome(): Promise<gr.RelayNode> {
+    const n = await readyNode('badadib');
+    fake.volumes = [{ id: 77, machine_id: 11, label: 'hangouts_relay_home_11', instances: [n.instanceId], start_date: Date.now() / 1000 }];
+    await gr._sweepForTests();
+    return n;
+  }
+
+  it('a region short of homes makes the rented machine one: the volume comes with the box and the box is told to use it', async () => {
+    const n = await makeHome();
+    expect(fake.created[0].opts.volume).toEqual({ create: 500, sizeGb: 8, name: 'hangouts_relay_home_11', mountPath: '/data' });
+    expect((fake.created[0].opts.env as Record<string, string>).RELAY_CACHE_DIR).toBe('/data/relay-cache');
+    expect(n.volume).toBe('created');
+    expect(gr._homesForTests()).toEqual([expect.objectContaining({ _id: 11, region: 'eu', volumeId: 77, usdGbMonth: 0.2 })]);
+    // Enough homes: the next machine is not made one.
+    fake.offers = [homeOffer({ id: 2, machine_id: 22, avail_vol_ask_id: 501 })];
+    Object.assign(config, { GPU_RELAY_STREAMS_PER_BOX: 1, GPU_RELAY_USERS: new Set(['badadib', 'alice']) });
+    gr.ensureNode('alice');
+    await gr._settleForTests();
+    expect(fake.created[1].opts.volume).toBeUndefined();
+    expect((fake.created[1].opts.env as Record<string, string>).RELAY_CACHE_DIR).toBeUndefined();
+  });
+
+  it('the next box goes to a home with a free GPU first, dearer or not, and mounts its volume', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const n = await makeHome();
+    vi.setSystemTime(Date.now() + 11 * 60_000);
+    await gr._tickForTests();
+    expect(n.phase).not.toBe('ready');
+    await gr._tickForTests();
+    fake.offers = [offer({ id: 9, machine_id: 99, dph_total: 0.05 }), homeOffer({ id: 3, dph_total: 0.12 })];
+    gr.ensureNode('alice');
+    await gr._settleForTests();
+    const last = fake.created[fake.created.length - 1];
+    expect(last.offerId).toBe(3);
+    expect(last.opts.volume).toEqual({ attach: 77, mountPath: '/data' });
+    expect(fake.queries.some((q) => JSON.stringify(q.machine_id) === JSON.stringify({ in: [11] }))).toBe(true);
+  });
+
+  it('a home whose volume a box holds is not handed to a second box', async () => {
+    await makeHome();
+    Object.assign(config, { GPU_RELAY_STREAMS_PER_BOX: 1 });
+    fake.offers = [homeOffer({ id: 3 })];
+    gr.ensureNode('alice');
+    await gr._settleForTests();
+    expect(fake.created[1].offerId).toBe(3);
+    expect(fake.created[1].opts.volume).toBeUndefined();
+  });
+
+  it('pricey storage, too little room or a shaky host: never a home', async () => {
+    for (const o of [
+      homeOffer({ avail_vol_dph: 0.5 / 730 }), homeOffer({ avail_vol_size: 4 }),
+      homeOffer({ reliability2: 0.97 }), homeOffer({ avail_vol_ask_id: null }),
+    ]) expect(gr.canBeHome(o as never)).toBe(false);
+    expect(gr.canBeHome(homeOffer() as never)).toBe(true);
+  });
+
+  it('when vast refuses the volume the same offer is rented without it', async () => {
+    fake.volumeFails = true;
+    gr.ensureNode('badadib');
+    await gr._settleForTests();
+    expect(fake.created).toHaveLength(1);
+    expect(fake.created[0].opts.volume).toBeUndefined();
+    expect(gr._homesForTests()).toEqual([]);
+    expect(gr._nodesForTests()[0].phase).toBe('booting');
+  });
+
+  it('a new home learns its volume by name, or as the one new volume on its machine; one that never shows up is forgotten', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    gr.ensureNode('badadib');
+    await gr._settleForTests();
+    fake.volumes = [{ id: 78, machine_id: 11, label: null, instances: [], start_date: Date.now() / 1000 }];
+    await gr._sweepForTests();
+    expect(gr._homesForTests()[0].volumeId).toBe(78);
+    gr._resetGpuRelayForTests();
+    fake.volumes = [];
+    const h = gr._putHomeForTests({ _id: 33, region: 'eu' });
+    vi.setSystemTime(Date.now() + 61 * 60_000);
+    await gr._sweepForTests();
+    expect(gr._homesForTests()).not.toContain(h);
+  });
+
+  it('homes are given up when they failed twice, are never free, go unused or are more than wanted; never while a box holds them', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    Object.assign(config, { GPU_RELAY_HOMES: { eu: 3 } });
+    fake.volumes = [61, 62, 63, 64].map((id) => ({ id, machine_id: id, label: `hangouts_relay_home_${id}`, instances: [] }));
+    gr._putHomeForTests({ _id: 61, region: 'eu', volumeId: 61, failures: 2 });
+    gr._putHomeForTests({ _id: 62, region: 'eu', volumeId: 62, misses: 20 });
+    gr._putHomeForTests({ _id: 63, region: 'eu', volumeId: 63, lastUsedAt: Date.now() - 15 * 24 * 3_600_000 });
+    gr._putHomeForTests({ _id: 64, region: 'eu', volumeId: 64 });
+    await gr._sweepForTests();
+    expect(fake.deletedVolumes.sort()).toEqual([61, 62, 63]);
+    expect(gr._homesForTests().map((h) => h._id)).toEqual([64]);
+    // Fewer wanted: the least recently used goes, unless a box holds it.
+    Object.assign(config, { GPU_RELAY_HOMES: { eu: 0 } });
+    fake.offers = [homeOffer({ id: 5, machine_id: 64 })];
+    Object.assign(config, { GPU_RELAY_HOMES: { eu: 1 } });
+    gr.ensureNode('badadib');
+    await gr._settleForTests();
+    expect(fake.created[0].opts.volume).toEqual({ attach: 64, mountPath: '/data' });
+    Object.assign(config, { GPU_RELAY_HOMES: { eu: 0 } });
+    await gr._sweepForTests();
+    expect(fake.deletedVolumes).not.toContain(64);
+  });
+
+  it('a volume with our name that no home has is deleted; other volumes are left alone', async () => {
+    fake.volumes = [
+      { id: 90, machine_id: 5, label: 'hangouts_relay_home_5', instances: [] },
+      { id: 91, machine_id: 6, label: 'my_own_volume', instances: [] },
+      { id: 92, machine_id: 7, label: 'hangouts_relay_home_7', instances: [1] },
+    ];
+    await gr._sweepForTests();
+    expect(fake.deletedVolumes).toEqual([90]);
+  });
+
+  it('a home with no free GPU when we need one counts a miss; a box there that carries a stream clears its failures', async () => {
+    const n = await makeHome();
+    const h = gr._homesForTests()[0];
+    h.failures = 1;
+    const r = await gr.openRelayLeg(n, { owner: 'badadib', roomName: 'r1', streamKey: 'LKKEY', offerSdp: 'v=0' });
+    expect(r.ok).toBe(true);
+    const rid = gr._legsForTests()[0].rid;
+    expect((await gr.relayPublish(rid, tokenOf(0), 'v=0', 'nvenc')).ok).toBe(true);
+    expect(h.failures).toBe(0);
+    // The home is held by n; a second box in the region finds it busy (not a miss).
+    Object.assign(config, { GPU_RELAY_STREAMS_PER_BOX: 1 });
+    fake.offers = [offer({ id: 8, machine_id: 88 })];
+    gr.ensureNode('alice');
+    await gr._settleForTests();
+    expect(h.misses).toBe(0);
+  });
+
+  it('a box on a home that is no good counts against the home', async () => {
+    await makeHome();
+    const n = gr._nodesForTests()[0];
+    // Rent another box on the home after the first is gone, and let it fail to boot.
+    n.phase = 'failed';
+    n.instanceId = null;
+    n.phaseAt = 0;
+    await gr._tickForTests();
+    gr.ensureNode('badadib');
+    await gr._settleForTests();
+    const m = gr._nodesForTests().find((x) => x.phase === 'booting')!;
+    expect(m.home).toBe(11);
+    m.rentedAt = Date.now() - 7 * 60_000;
+    await gr._tickForTests();
+    expect(gr._homesForTests()[0].failures).toBe(1);
   });
 });

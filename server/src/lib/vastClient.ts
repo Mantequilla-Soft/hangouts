@@ -37,6 +37,10 @@ export interface VastOffer {
   verification?: string;
   /** The host's address (offers carry it before renting). */
   public_ipaddr?: string | null;
+  /** A volume can be made on this machine: its offer id, price (USD per GB per HOUR) and free GB. */
+  avail_vol_ask_id?: number | null;
+  avail_vol_dph?: number | null;
+  avail_vol_size?: number | null;
 }
 
 export interface VastInstance {
@@ -91,6 +95,14 @@ export interface CreateInstanceOptions {
   onstart: string;
   /** e.g. 'ssh_direc ssh_proxy' (SSH for debugging; the onstart script still runs). */
   runtype: string;
+  /**
+   * A local volume mounted into the box: an existing one of ours (`attach`,
+   * its volume id), or a new one made with the box (`create`, the machine's
+   * volume offer id from the offer's avail_vol_ask_id).
+   */
+  volume?:
+    | { attach: number; mountPath: string }
+    | { create: number; sizeGb: number; name: string; mountPath: string };
 }
 
 /** Rent an offer. Returns the new instance id. */
@@ -105,6 +117,11 @@ export async function createInstance(offerId: number, o: CreateInstanceOptions):
     runtype: o.runtype,
     // Fail at once when the offer was taken meanwhile, instead of queueing.
     cancel_unavail: true,
+    ...(o.volume ? {
+      volume_info: 'attach' in o.volume
+        ? { create_new: false, volume_id: o.volume.attach, mount_path: o.volume.mountPath }
+        : { create_new: true, volume_id: o.volume.create, size: o.volume.sizeGb, name: o.volume.name, mount_path: o.volume.mountPath },
+    } : {}),
   });
   if (!out.success || typeof out.new_contract !== 'number') {
     throw new VastError(200, `vast.ai rent refused: ${String(out.error ?? out.msg ?? 'unknown').slice(0, 200)}`);
@@ -132,6 +149,36 @@ export async function listInstances(): Promise<VastInstance[]> {
 export async function destroyInstance(id: number): Promise<boolean> {
   try {
     await call('DELETE', `/instances/${id}/`, {});
+    return true;
+  } catch (err) {
+    if (err instanceof VastError && err.status === 404) return true;
+    throw err;
+  }
+}
+
+/** One of OUR volumes, as /volumes/ lists it (only the fields we read). */
+export interface VastVolume {
+  id: number;
+  machine_id?: number;
+  label?: string | null;
+  name?: string | null;
+  status?: string | null;
+  disk_space?: number;
+  /** When it was made (unix seconds). */
+  start_date?: number | null;
+  /** The instances using it. */
+  instances?: unknown[] | null;
+}
+
+export async function listVolumes(): Promise<VastVolume[]> {
+  const out = await call<{ volumes?: VastVolume[] }>('GET', '/volumes/');
+  return Array.isArray(out.volumes) ? out.volumes : [];
+}
+
+/** Delete a volume (vast refuses while an instance uses it). True when it is gone. */
+export async function deleteVolume(id: number): Promise<boolean> {
+  try {
+    await call('DELETE', `/volumes/?id=${encodeURIComponent(String(id))}`);
     return true;
   } catch (err) {
     if (err instanceof VastError && err.status === 404) return true;

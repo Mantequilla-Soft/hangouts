@@ -99,7 +99,7 @@ export const whipRoutes: FastifyPluginAsync = async (fastify) => {
       if (isTemplateBusy(template._id.toHexString())) {
         return plain(reply, 409, 'This template is already live. Stop the other stream first.');
       }
-      const result = await startHeadlessStream(template, request.body as string);
+      const result = await startHeadlessStream(template, request.body as string, request.ip);
       if (!result.ok) return plain(reply, result.status, result.message);
 
       for (const [k, v] of Object.entries(result.headers)) {
@@ -154,7 +154,7 @@ export const whipRoutes: FastifyPluginAsync = async (fastify) => {
     if (!STUDIO_ROOM_RE.test(room) || !STUDIO_KEY_RE.test(key)) {
       return plain(reply, 404, 'No such stream address. Copy the current one from the studio.');
     }
-    const res = await studioObsPublish(room, key, request.body as string);
+    const res = await studioObsPublish(room, key, request.body as string, request.ip);
     if (!res.ok) return plain(reply, res.status, res.message);
     for (const [k, v] of Object.entries(res.headers)) {
       if (k !== 'content-type') reply.header(k, v);

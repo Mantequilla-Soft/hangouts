@@ -421,10 +421,10 @@ answer every signed-in user; `eligible: false` means the relay is not for them.
 
 | Route | Auth | Body | Answer |
 |---|---|---|---|
-| `GET /gpu-relay/status` | session (also the OBS dock), 60/min | | `{ enabled, eligible, state, since, gpu, location, encoder, error, idleMinutesLeft }`; `state`: `off \| idle \| starting \| ready \| live \| failed`. |
-| `POST /gpu-relay/warm` | session (also the OBS dock), 10/min | | The same answer; rents a box for the caller if they are eligible and have none. |
+| `GET /gpu-relay/status` | session (also the OBS dock), 60/min | | `{ enabled, eligible, state, since, gpu, location, encoder, error, idleMinutesLeft, region }`; `state`: `off \| idle \| starting \| ready \| live \| failed` (`live` only while the caller's own stream goes through the box, which other streamers may share); `region`: `eu \| us \| asia`, `any` without regions. |
+| `POST /gpu-relay/warm` | session (also the OBS dock), 10/min | | The same answer; if the caller is eligible and has no box, puts them on a box in their region with room, else rents one there (region from the caller's address). |
 | `GET /gpu-relay/node/:file` | none, 60/min | | The box's setup files (`bootstrap.sh`, `transcode.sh`, `nvenc_onegpu.c`, `watchdog.sh`); 404 while the relay is off. |
-| `POST /gpu-relay/node/ready` | `Authorization: Bearer <node token>`, 30/min | `{ node, encoder, note? }` | `{ ok: true }`; 404 unknown node, 401 wrong token. |
+| `POST /gpu-relay/node/ready` | `Authorization: Bearer <node token>`, 30/min | `{ node, encoder, note?, cache?, zerocopy? }` | `{ ok: true }`; 404 unknown node, 401 wrong token. `cache`: what a home's volume did for the setup (`none`, `hit`, `filled`); `zerocopy`: `1` when the all-GPU path passed its test. |
 | `POST /gpu-relay/node/heartbeat` | `Authorization: Bearer <node token>`, 30/min | `{ node, instance?, streaming? }` | The box's watchdog, every minute. `{ keep: true, instance }`, or `{ keep: false, reason }` and the box destroys itself (`reason`: `relay_off` 410, `unknown_node` 404, `denied` 401, `other_box` or `ending` 410). 503 while the API is still loading its records. |
 | `POST /whip/_relay/:rid` | `Authorization: Bearer <node token>`, 30/min | SDP offer (`application/sdp`), `?enc=nvenc\|x264` | 201 SDP answer from the ingress (public UDP candidates first), `Location: /whip/_relay/<rid>`. |
 | `DELETE /whip/_relay/:rid` | `Authorization: Bearer <node token>`, 30/min | | 200; ends the box's leg, not the stream. |

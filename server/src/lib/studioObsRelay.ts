@@ -93,7 +93,7 @@ export type StudioPublishResult =
   | { ok: false; status: number; message: string };
 
 /** POST /whip/studio/<room>/<key>: OBS connects to the studio's OBS source. */
-export async function studioObsPublish(room: string, key: string, offerSdp: string): Promise<StudioPublishResult> {
+export async function studioObsPublish(room: string, key: string, offerSdp: string, clientIp?: string): Promise<StudioPublishResult> {
   let ingress: IngressInfo | undefined;
   let host: string | undefined;
   try {
@@ -116,7 +116,7 @@ export async function studioObsPublish(room: string, key: string, offerSdp: stri
 
   let premium = false;
   try { premium = (await getUserStatus(host)).premium; } catch { /* the relay test list still applies */ }
-  const node = await relayNodeForStream(host, premium).catch(() => null);
+  const node = await relayNodeForStream(host, premium, clientIp).catch(() => null);
   if (node) {
     const r = await openRelayLeg(node, { owner: host, roomName: room, streamKey: key, offerSdp, kind: 'studio' });
     if (r.ok) {

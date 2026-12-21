@@ -28,7 +28,7 @@ export const gpuRelayRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.post('/gpu-relay/warm', {
     preHandler: [requireAuth],
     config: { rateLimit: { max: 10, timeWindow: '1 minute' }, dock: true },
-  }, async (request) => warmRelay(request.username));
+  }, async (request) => warmRelay(request.username, request.ip));
 
   fastify.get('/gpu-relay/node/:file', {
     logLevel: 'warn',
@@ -48,12 +48,15 @@ export const gpuRelayRoutes: FastifyPluginAsync = async (fastify) => {
     if (!relayEnabled()) return reply.code(404).send();
     const auth = request.headers.authorization ?? '';
     const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
-    const body = (request.body ?? {}) as { node?: unknown; encoder?: unknown; note?: unknown };
+    const body = (request.body ?? {}) as { node?: unknown; encoder?: unknown; note?: unknown; cache?: unknown; zerocopy?: unknown };
     if (!token || typeof body.node !== 'string' || !/^[A-Za-z0-9]{6,32}$/.test(body.node)) {
       return reply.code(400).send({ error: 'bad_request' });
     }
     const res = await nodeReady(body.node, token, typeof body.encoder === 'string' ? body.encoder : '',
-      typeof body.note === 'string' ? body.note : '');
+      typeof body.note === 'string' ? body.note : '', {
+        cache: typeof body.cache === 'string' ? body.cache : undefined,
+        zerocopy: body.zerocopy === 1 || body.zerocopy === true,
+      });
     if (res === 'unknown') return reply.code(404).send({ error: 'unknown_node' });
     if (res === 'denied') return reply.code(401).send({ error: 'denied' });
     return { ok: true };

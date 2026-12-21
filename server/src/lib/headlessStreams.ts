@@ -276,7 +276,7 @@ const PASS_HEADERS = ['content-type', 'etag', 'link', 'accept-patch'];
  * answer OBS's SDP offer. On any failure, everything created so far is torn
  * down again — a failed connect must not leave a room or ingress behind.
  */
-export async function startHeadlessStream(template: TemplateDoc, offerSdp: string): Promise<StartResult> {
+export async function startHeadlessStream(template: TemplateDoc, offerSdp: string, clientIp?: string): Promise<StartResult> {
   const templateId = template._id.toHexString();
   const owner = template.owner;
 
@@ -287,7 +287,7 @@ export async function startHeadlessStream(template: TemplateDoc, offerSdp: strin
     // OBS coming back while its live session waits out the lost-signal grace:
     // same room, same post, same recording.
     if (current && current.state === 'live' && current.notPublishingSince !== null && !current.resuming) {
-      return resumeHeadlessStream(current, offerSdp);
+      return resumeHeadlessStream(current, offerSdp, clientIp);
     }
     return { ok: false, status: 409, error: 'already_live', message: 'This template is already streaming' };
   }
@@ -330,7 +330,7 @@ export async function startHeadlessStream(template: TemplateDoc, offerSdp: strin
     });
     roomName = room.name;
 
-    const linked = await connectIngress(roomName, owner, offerSdp, premium);
+    const linked = await connectIngress(roomName, owner, offerSdp, premium, clientIp);
     if (!linked.ok) {
       ingressId = linked.ingressId;
       await release();
@@ -385,7 +385,7 @@ async function noteRelayInRoom(roomName: string, relay: { rid: string; nodeId: s
  * straight to the ingress. On failure the ingress (if made) is left for the
  * caller to delete.
  */
-async function connectIngress(roomName: string, owner: string, offerSdp: string, premium: boolean): Promise<IngressLink> {
+async function connectIngress(roomName: string, owner: string, offerSdp: string, premium: boolean, clientIp?: string): Promise<IngressLink> {
   const passthrough = obsPassthrough();
   const info = await ingressClient.createIngress(IngressInput.WHIP_INPUT, {
     name: `headless-${roomName}`,
@@ -419,7 +419,7 @@ async function connectIngress(roomName: string, owner: string, offerSdp: string,
   // GPU relay: the node takes OBS's offer and its ffmpeg publishes into this
   // ingress through /whip/_relay. No ready node, or one that does not answer:
   // OBS goes straight to the ingress, as without the relay.
-  const node = await relayNodeForStream(owner, premium).catch(() => null);
+  const node = await relayNodeForStream(owner, premium, clientIp).catch(() => null);
   if (node) {
     const r = await openRelayLeg(node, { owner, roomName, streamKey: info.streamKey, offerSdp });
     if (r.ok) {
@@ -475,10 +475,10 @@ async function connectIngress(roomName: string, owner: string, offerSdp: string,
  * stream, the VOD egress (which records the room) carries on, and the go-live
  * extras do not run again. OBS gets a new session token; the old one is dead.
  */
-async function resumeHeadlessStream(s: Session, offerSdp: string): Promise<StartResult> {
+async function resumeHeadlessStream(s: Session, offerSdp: string, clientIp?: string): Promise<StartResult> {
   s.resuming = true;
   try {
-    const linked = await connectIngress(s.roomName, s.owner, offerSdp, s.premium);
+    const linked = await connectIngress(s.roomName, s.owner, offerSdp, s.premium, clientIp);
     if (!linked.ok) {
       if (linked.ingressId) await ingressClient.deleteIngress(linked.ingressId).catch(() => { /* gone */ });
       return linked.result;

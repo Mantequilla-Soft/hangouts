@@ -298,7 +298,8 @@ describe('the studio\'s OBS address (GPU relay, lib/studioObsRelay.ts)', () => {
     expect(res.headers.etag).toBe('"n1"');
     expect(res.headers['content-type']).toMatch(/application\/sdp/);
     expect(res.body).toBe('v=0\r\nanswer\r\n');
-    expect(studio.studioObsPublish).toHaveBeenCalledWith(ROOM, KEY, SDP);
+    // With OBS's address, for the region of a relay box.
+    expect(studio.studioObsPublish).toHaveBeenCalledWith(ROOM, KEY, SDP, expect.any(String));
   });
 
   it('415s a non-SDP body, 404s a malformed address before any lookup, passes refusals on as text', async () => {
