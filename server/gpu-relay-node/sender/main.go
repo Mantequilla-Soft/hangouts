@@ -1,6 +1,6 @@
 // relay-sender: the GPU relay box's sender (lib/gpuRelay.ts, transcode.sh).
 //
-// transcode.sh's ffmpeg encodes OBS's stream in up to three qualities and
+// transcode.sh's ffmpeg encodes OBS's stream in two (or three) qualities and
 // sends each as RTP to 127.0.0.1 (one port per quality, one for the sound).
 // This program sends them on to the 3Speak API's WHIP relay endpoint as ONE
 // WebRTC stream whose qualities are simulcast layers, so LiveKit can give each

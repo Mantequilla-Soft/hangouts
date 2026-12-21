@@ -1080,24 +1080,30 @@ describe('home machines', () => {
   });
 });
 
-describe('three qualities from the box', () => {
-  const ready3 = async (sessions: number) => {
+describe('several qualities from the box', () => {
+  const ready3 = async (sessions: number, layers = 2) => {
     gr.ensureNode('badadib');
     await gr._settleForTests();
     const n = gr._nodesForTests().find((x) => x.owner === 'badadib')!;
     bootInstance(n.instanceId!);
-    expect(await gr.nodeReady(n.id, tokenOf(), 'nvenc', '', { sessions, layers: 3 })).toBe('ok');
+    expect(await gr.nodeReady(n.id, tokenOf(), 'nvenc', '', { sessions, layers })).toBe('ok');
     await gr._tickForTests();
     return n;
   };
   const open = (n: gr.RelayNode, owner: string, room: string, kind?: 'template' | 'studio') =>
     gr.openRelayLeg(n, { owner, roomName: room, streamKey: 'LKKEY', offerSdp: 'v=0', ...(kind ? { kind } : {}) });
 
-  it('a box that makes three qualities takes as many streams as its GPU has encoders for', async () => {
-    Object.assign(config, { GPU_RELAY_USERS: new Set(['badadib', 'alice', 'bob']) });
+  it('a GeForce box (8 encodes) with two qualities per stream carries the full 4 streams', async () => {
     const n = await ready3(8);
+    expect(n).toMatchObject({ layers: 2, sessions: 8 });
+    expect(gr.boxCapacity(n)).toBe(4);
+  });
+
+  it('a box takes only as many streams as its GPU has encodes for', async () => {
+    Object.assign(config, { GPU_RELAY_USERS: new Set(['badadib', 'alice', 'bob']) });
+    const n = await ready3(8, 3);
     expect(n).toMatchObject({ layers: 3, sessions: 8 });
-    // 8 encoders (a GeForce card) at 3 each: 2 streams, though 4 are allowed.
+    // 8 encodes at 3 each: 2 streams, though 4 are allowed.
     expect(gr.boxCapacity(n)).toBe(2);
     expect((await open(n, 'badadib', 'r1')).ok).toBe(true);
     expect((await open(n, 'alice', 'r2')).ok).toBe(true);
@@ -1110,9 +1116,10 @@ describe('three qualities from the box', () => {
     expect(gr.boxCapacity({ layers: null, sessions: null })).toBe(4);
     expect(gr.boxCapacity({ layers: 3, sessions: 64 })).toBe(4);
     expect(gr.boxCapacity({ layers: 3, sessions: 2 })).toBe(1);
+    expect(gr.boxCapacity({ layers: 2, sessions: 6 })).toBe(3);
   });
 
-  it('takes only 3 as three qualities, and a sane encoder count', async () => {
+  it('takes only 2 or 3 qualities, and a sane encoder count', async () => {
     gr.ensureNode('badadib');
     await gr._settleForTests();
     const n = gr._nodesForTests()[0];

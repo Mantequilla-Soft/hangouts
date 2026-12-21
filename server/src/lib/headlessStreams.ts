@@ -718,7 +718,7 @@ async function goLive(s: Session, video: TrackInfo | undefined, info: IngressInf
   await recordGoLive(s.owner, s.roomName);
   log.info('live', { room: s.roomName, portrait, width: w, height: h, vod: vodAllowed });
 
-  // A relay box that sends three qualities uploads them as HLS files too: the
+  // A relay box that sends several qualities uploads them as HLS files too: the
   // replay and rewind take its best quality, so this server encodes nothing
   // (checkSession falls back to the egresses if the files stop).
   const fromBox = s.relay !== null && relayLegHasFeed(s.relay.rid);

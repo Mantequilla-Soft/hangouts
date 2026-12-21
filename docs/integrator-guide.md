@@ -469,10 +469,10 @@ For big audiences the server moves viewers from WebRTC to HLS.
   time and rejoins with `delivery: 'hls'` (SDK `lib/undecodableVideo.ts`).
 - One HLS egress per stream (2 s segments, one rendition at `HLS_VIDEO_BITRATE`),
   started by the first HLS viewer, stopped 5 minutes after the last one.
-- An OBS stream whose GPU relay box sends three qualities (see GPU relay) needs
-  no egress: `live.m3u8` is then the box's master playlist over `v0.m3u8` to
-  `v2.m3u8` (the source's height up to 1080, 2/3 and 1/3 of it) and the player
-  picks. When the box's files stop, the egress takes over at the next sweep
+- An OBS stream whose GPU relay box sends two qualities (see GPU relay) needs
+  no egress: `live.m3u8` is then the box's master playlist over `v0.m3u8` and
+  `v1.m3u8` (the source's height up to 1080, and 2/3 of it: 1080p and 720p)
+  and the player picks. When the box's files stop, the egress takes over at the next sweep
   (15 s), and the other way round; a player still on a quality playlist gets a
   404 and starts over on `live.m3u8`.
 - `HLS_PUBLIC_BASE` puts a CDN in front (origin = this API's `/rooms/:name/hls/*`).
@@ -597,12 +597,13 @@ talks WHIP to `${PUBLIC_WHIP_BASE}/<owner>/<slug>`.
   IDR keyframes every 2 s and spatial adaptive quantisation. The box tests this
   path at setup; a stream it fails for gets the old path (frames copied through
   the CPU).
-- Three qualities: a box with NVENC, at least 3 GPU encodes at once and the
+- Two qualities: a box with NVENC, at least 2 GPU encodes at once and the
   sender (`server/gpu-relay-node/sender/`, Go, built at setup with a pinned Go
   or taken from a home's volume) runs one ffmpeg per stream that decodes once
-  and encodes the source's height (up to 1080) at `GPU_RELAY_VIDEO_KBPS`, 2/3
-  of it at 45% and 1/3 at 13%. The sender sends the three to the ingress as
-  simulcast layers of one WebRTC stream (LiveKit gives each viewer the layer
+  and encodes the source's height (up to 1080) at `GPU_RELAY_VIDEO_KBPS` and
+  2/3 of it (720p from 1080p) at 45%. `transcode.sh` can add a third, 1/3 of
+  it at 13% (`RELAY_LAYERS=3` on the box); setup asks for two. The sender
+  sends them to the ingress as simulcast layers of one WebRTC stream (LiveKit gives each viewer the layer
   their connection carries) and uploads the same encodes as HLS files
   (`PUT /gpu-relay/feed/<rid>/<file>`). For that stream this server runs no
   egress: HLS viewers get the box's playlists, and the DVR (rewind, clips) and
@@ -612,15 +613,17 @@ talks WHIP to `${PUBLIC_WHIP_BASE}/<owner>/<slug>`.
   files stop for 15 s while OBS still publishes, this server records the rest
   with its own egresses and joins the replay from both parts. The box tests
   the whole command at setup and reports `layers` and `sessions`; a stream
-  whose first run fails within seconds gets one quality from then on.
+  whose first run fails within seconds gets one quality from then on. The
+  lowest quality is 720p (about 3 Mbit/s with sound), for WebRTC and HLS
+  viewers alike: there is nothing lower to fall back to.
 - One quality only for the studio's OBS source (the studio re-encodes it into
   its canvas) and for a stream whose ingress re-encodes (`OBS_PASSTHROUGH`
   off): LiveKit's ingress takes simulcast only when it forwards. The API asks
   the box with `?q=1` on OBS's address on the box.
-- A GeForce GPU runs 8 encodes at once for the whole machine and a stream with
-  three qualities takes three, so a box carries at most
-  `min(GPU_RELAY_STREAMS_PER_BOX, floor(encodes / 3))` streams (2 on a GeForce
-  box).
+- A GeForce GPU runs 8 encodes at once for the whole machine and a stream
+  takes one per quality, so a box carries at most
+  `min(GPU_RELAY_STREAMS_PER_BOX, floor(encodes / qualities))` streams (4 on a
+  GeForce box with two qualities).
 
 - A box is rented when the client asks for it (`POST /gpu-relay/warm`, e.g. when
   the streamer opens the OBS dialog or the dock) or when OBS connects. Booting takes
@@ -786,7 +789,7 @@ value). Required ones have no default.
 | `GPU_RELAY_COUNTRIES` | empty | Comma list of ISO country codes for offers; empty = anywhere. |
 | `GPU_RELAY_MAX_RTT_MS` | `0` | Round trip from the API to a box; offers and booted boxes farther away are skipped. `0` = no limit. |
 | `GPU_RELAY_VIDEO_KBPS` | `6000` | Video bitrate the box sends on. |
-| `GPU_RELAY_STREAMS_PER_BOX` | `4` | Streamers who share one box (1 to 8); fewer on a box whose GPU runs too few encodes for three qualities per stream. |
+| `GPU_RELAY_STREAMS_PER_BOX` | `4` | Streamers who share one box (1 to 8); fewer on a box whose GPU runs too few encodes for its streams' qualities. |
 | `GPU_RELAY_REGIONS` | empty | Regions to rent in with each one's round-trip limit in ms (`eu:180,us:90,asia:320`; `0` = no limit). Empty = one pool anywhere, with `GPU_RELAY_MAX_RTT_MS`. `GPU_RELAY_COUNTRIES`, when set, still applies on top. |
 | `GPU_RELAY_HOMES` | empty | Home machines to keep per region (`eu:2,us:2,asia:1`); each holds a small vast volume so boxes there start fast. Needs `GPU_RELAY_REGIONS`. Empty = no volumes (existing ones are deleted). |
 | `GPU_RELAY_HOME_GB`, `GPU_RELAY_HOME_MAX_USD_GB_MONTH`, `GPU_RELAY_HOME_IDLE_DAYS` | `8`, `0.25`, `14` | Size of a home's volume (fixed once made); the most its storage may cost (USD per GB per month); days unused before a home is given up. |

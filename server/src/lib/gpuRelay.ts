@@ -1176,8 +1176,8 @@ function usersOf(n: RelayNode, now: number): Set<string> {
 
 /**
  * Streams one box carries: GPU_RELAY_STREAMS_PER_BOX, fewer when its GPU runs
- * fewer encodes at once than the streams' qualities need (a GeForce runs 8,
- * so 2 streams of three qualities). Unknown until the box reports ready.
+ * fewer encodes at once than the streams' qualities need (a GeForce runs 8:
+ * 4 streams of two qualities). Unknown until the box reports ready.
  */
 export function boxCapacity(n: Pick<RelayNode, 'layers' | 'sessions'>): number {
   const cap = config.GPU_RELAY_STREAMS_PER_BOX;
@@ -1264,7 +1264,7 @@ export async function nodeReady(
   n.calledBack = true;
   n.encoder = /^(nvenc|x264)$/.test(encoder) ? encoder : 'x264';
   n.cache = extra.cache && /^(none|hit|filled)$/.test(extra.cache) ? extra.cache : null;
-  n.layers = extra.layers === 3 ? 3 : 1;
+  n.layers = extra.layers === 2 || extra.layers === 3 ? extra.layers : 1;
   n.sessions = typeof extra.sessions === 'number' && Number.isInteger(extra.sessions) && extra.sessions >= 0
     ? Math.min(extra.sessions, 64) : null;
   // Why the GPU encoder failed, when it did (the box's own test output).
@@ -1477,11 +1477,11 @@ export function relayLegForFeed(rid: string, token: string): { roomName: string;
   return { roomName: found.leg.roomName, kind: found.leg.kind };
 }
 
-/** The leg's box sends three qualities and uploads HLS files: the stream can record from them. */
+/** The leg's box sends several qualities and uploads HLS files: the stream can record from them. */
 export function relayLegHasFeed(rid: string): boolean {
   const leg = legs.get(rid);
   const node = leg && !leg.single ? nodes.get(leg.nodeId) : undefined;
-  return node?.layers === 3;
+  return (node?.layers ?? 1) > 1;
 }
 
 /** POST /whip/_relay/<rid> from the box's ffmpeg: on to the stream's ingress. */

@@ -296,7 +296,7 @@ describe('the box\'s setup on a home machine', () => {
     expect(seen.some((s) => s.url.includes('github'))).toBe(false);
   }, 20_000);
 
-  it('three qualities: the sender from the volume (no Go download), the real transcode passes its test, and says so', async () => {
+  it('two qualities: the sender from the volume (no Go download), the real transcode passes its test, and says so', async () => {
     const src = readFileSync(BOOTSTRAP, 'utf8');
     const mtx = /^MTX_SHA256=(\w+)/m.exec(src)![1];
     const ff = /^FFMPEG_SHA256=(\w+)/m.exec(src)![1];
@@ -331,13 +331,13 @@ describe('the box\'s setup on a home machine', () => {
     });
     await new Promise((resolve) => k.on('exit', resolve));
     const ready = seen.find((s) => s.url === '/gpu-relay/node/ready');
-    expect(JSON.parse(ready!.body)).toMatchObject({ encoder: 'nvenc', sessions: 12, layers: 3 });
+    expect(JSON.parse(ready!.body)).toMatchObject({ encoder: 'nvenc', sessions: 12, layers: 2 });
     const calls = readFileSync(join(dir, 'calls'), 'utf8');
-    expect(calls).toContain(`probe MTX_PATH=s-probe RELAY_LAYERS=3 TRANSCODE_PROBE=${dir}/opt/zc-test.mp4`);
+    expect(calls).toContain(`probe MTX_PATH=s-probe RELAY_LAYERS=2 TRANSCODE_PROBE=${dir}/opt/zc-test.mp4`);
     expect(calls).not.toMatch(/^tar /m); // no Go unpacked
     expect(readFileSync(join(dir, 'opt', 'sender.how'), 'utf8').trim()).toBe('cached');
     expect(statSync(join(dir, 'opt', 'relay-sender')).mode & 0o111).not.toBe(0);
-    expect(readFileSync(join(dir, 'opt', 'env'), 'utf8')).toMatch(/^RELAY_LAYERS=3$/m);
+    expect(readFileSync(join(dir, 'opt', 'env'), 'utf8')).toMatch(/^RELAY_LAYERS=2$/m);
     // The test clip is gone after the probe.
     expect(existsSync(join(dir, 'opt', 'zc-test.mp4'))).toBe(false);
   }, 20_000);
@@ -382,31 +382,32 @@ describe('the box\'s transcode (one per stream)', () => {
     expect(existsSync(join(dir, 'relay', `plain-${RID}`))).toBe(false);
   }, 10_000);
 
-  describe('three qualities', () => {
+  describe('several qualities', () => {
     /** setup() plus a relay-sender that notes its arguments and token, then runs `body`. */
     function ladder(over: Record<string, string> = {}, ff = 'exit 1', body = 'while true; do sleep 0.1; done') {
-      const e = setup({ RELAY_LAYERS: '3', ...over }, ff);
+      const e = setup({ RELAY_LAYERS: '2', ...over }, ff);
       writeFileSync(join(dir, 'relay', 'relay-sender'), `#!/bin/bash\necho "$RELAY_NODE_TOKEN $*" >> ${dir}/sender-args\ntrap 'echo TERM >> ${dir}/sender-term; exit 0' TERM\n${body}\n`, { mode: 0o755 });
       return e;
     }
     const senderRuns = () => readFileSync(join(dir, 'sender-args'), 'utf8').trim().split('\n');
 
-    it('one ffmpeg makes three qualities for the sender and as HLS; the sender gets them on its own ports', async () => {
+    it('one ffmpeg makes 1080p and 720p for the sender and as HLS; the sender gets them on its own ports', async () => {
       const e = ladder();
       const k = run(TRANSCODE, e);
       await new Promise((resolve) => k.on('exit', resolve));
       const ff = runs()[0];
       expect(ff).toContain('-hwaccel cuda -hwaccel_output_format cuda');
-      expect(ff).toContain("[0:v]scale_cuda=w=-2:h='min(ih,1080)'[t];[t]split=3[v0][s1][s2]");
-      expect(ff).toContain('-b:v:0 6000k -maxrate:v:0 6000k -bufsize:v:0 12000k -b:v:1 2700k');
-      expect(ff).toContain('-b:v:2 780k');
-      expect(ff).toContain('-c:a:0 libopus -c:a:1 aac -c:a:2 aac -c:a:3 aac');
+      expect(ff).toContain("-filter_complex [0:v]scale_cuda=w=-2:h='min(ih,1080)'[t];[t]split=2[v0][s1];[s1]scale_cuda=w=-2:h='trunc(ih*2/3/2)*2'[v1] -map [v0] -map [v1] -map 0:a:0 -map 0:a:0 -map 0:a:0 -c:v");
+      expect(ff).toContain('-b:v:0 6000k -maxrate:v:0 6000k -bufsize:v:0 12000k -b:v:1 2700k -maxrate:v:1 2700k -bufsize:v:1 5400k -force_key_frames:v');
+      expect(ff).not.toContain('v:2');
+      expect(ff).toContain('-af aresample=async=1 -c:a:0 libopus -c:a:1 aac -c:a:2 aac -b:a 128k');
       expect(ff).toContain('-f tee');
-      expect(ff).toContain("[f=rtp:select=\\'v:0\\':rtpflags=skip_rtcp]rtp://127.0.0.1:30000?pkt_size=1150");
-      expect(ff).toContain("rtp://127.0.0.1:30003?pkt_size=1150");
+      expect(ff).toContain("[f=rtp:select=\\'v:0\\':rtpflags=skip_rtcp]rtp://127.0.0.1:30000?pkt_size=1150|[f=rtp:select=\\'v:1\\':rtpflags=skip_rtcp]rtp://127.0.0.1:30001?pkt_size=1150|[f=rtp:select=\\'a:0\\':rtpflags=skip_rtcp]rtp://127.0.0.1:30002?pkt_size=1150");
+      expect(ff).toContain("[f=hls:select=\\'v:0,v:1,a:1,a:2\\':onfail=ignore");
+      expect(ff).toContain("var_stream_map=\\'v:0,a:0 v:1,a:1\\'");
       expect(ff).toMatch(new RegExp(`master_pl_name=master\\.m3u8:hls_segment_filename=${dir}/relay/hls-${RID}/[0-9a-f]{8}_%v_%05d\\.ts`));
       expect(ff).toContain(`]${dir}/relay/hls-${RID}/v%v.m3u8`);
-      expect(senderRuns()[0]).toBe(`tok -whip ${base}/whip/_relay/${RID}?enc=nvenc -video 127.0.0.1:30000,127.0.0.1:30001,127.0.0.1:30002 -audio 127.0.0.1:30003 -hls-dir ${dir}/relay/hls-${RID} -hls-url ${base}/gpu-relay/feed/${RID}`);
+      expect(senderRuns()[0]).toBe(`tok -whip ${base}/whip/_relay/${RID}?enc=nvenc -video 127.0.0.1:30000,127.0.0.1:30001 -audio 127.0.0.1:30002 -hls-dir ${dir}/relay/hls-${RID} -hls-url ${base}/gpu-relay/feed/${RID}`);
       // ffmpeg died: the sender went with it, the HLS folder is gone.
       expect(await until(() => existsSync(join(dir, 'sender-term')), 3000)).toBe(true);
       expect(existsSync(join(dir, 'relay', `hls-${RID}`))).toBe(false);
@@ -429,7 +430,28 @@ describe('the box\'s transcode (one per stream)', () => {
       // Another stream's run takes the next eight ports.
       const k2 = run(TRANSCODE, { ...e, MTX_PATH: `s-${'B'.repeat(24)}` });
       await new Promise((resolve) => k2.on('exit', resolve));
-      expect(senderRuns()[1]).toContain('-video 127.0.0.1:30008,127.0.0.1:30009,127.0.0.1:30010 -audio 127.0.0.1:30011');
+      expect(senderRuns()[1]).toContain('-video 127.0.0.1:30008,127.0.0.1:30009 -audio 127.0.0.1:30010');
+    }, 10_000);
+
+    it('three qualities when asked for (RELAY_LAYERS=3): 360p added', async () => {
+      const e = ladder({ RELAY_LAYERS: '3' });
+      const k = run(TRANSCODE, e);
+      await new Promise((resolve) => k.on('exit', resolve));
+      const ff = runs()[0];
+      expect(ff).toContain("[t]split=3[v0][s1][s2];[s1]scale_cuda=w=-2:h='trunc(ih*2/3/2)*2'[v1];[s2]scale_cuda=w=-2:h='trunc(ih/3/2)*2'[v2] -map [v0] -map [v1] -map [v2] -map 0:a:0 -map 0:a:0 -map 0:a:0 -map 0:a:0");
+      expect(ff).toContain('-b:v:2 780k');
+      expect(ff).toContain('-c:a:0 libopus -c:a:1 aac -c:a:2 aac -c:a:3 aac');
+      expect(ff).toContain("select=\\'v:0,v:1,v:2,a:1,a:2,a:3\\'");
+      expect(ff).toContain("var_stream_map=\\'v:0,a:0 v:1,a:1 v:2,a:2\\'");
+      expect(senderRuns()[0]).toContain('-video 127.0.0.1:30000,127.0.0.1:30001,127.0.0.1:30002 -audio 127.0.0.1:30003');
+    }, 10_000);
+
+    it('a count it does not know: one quality', async () => {
+      const e = ladder({ RELAY_LAYERS: '5' });
+      const k = run(TRANSCODE, e);
+      await new Promise((resolve) => k.on('exit', resolve));
+      expect(runs()[0]).toContain('-f whip');
+      expect(existsSync(join(dir, 'sender-args'))).toBe(false);
     }, 10_000);
 
     it('the sender ending stops ffmpeg', async () => {
@@ -456,7 +478,7 @@ describe('the box\'s transcode (one per stream)', () => {
     }, 10_000);
 
     it('without the sender on the box: one quality', async () => {
-      const e = setup({ RELAY_LAYERS: '3' });
+      const e = setup({ RELAY_LAYERS: '2' });
       const k = run(TRANSCODE, e);
       await new Promise((resolve) => k.on('exit', resolve));
       expect(runs()[0]).toContain('-f whip');

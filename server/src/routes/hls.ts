@@ -14,7 +14,7 @@ import { hlsSource, touchHlsSession } from '../lib/hlsLive.js';
  * caches a 404 over a stream that is just starting.
  *
  * From a GPU relay box (lib/relayFeed.ts), live.m3u8 is the box's master
- * playlist and v0/v1/v2.m3u8 its three qualities. A player still asking for a
+ * playlist and v0.m3u8, v1.m3u8 (v2.m3u8) its qualities. A player still asking for a
  * quality after the box's files stopped gets a 404 and starts over (the SDK
  * rebuilds its player), which brings it this server's own playlist.
  */

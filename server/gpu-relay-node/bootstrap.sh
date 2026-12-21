@@ -7,7 +7,7 @@
 # NVENC fix for multi-GPU hosts (nvenc_onegpu.c) and relay-sender (sender/,
 # with a pinned Go), tests the GPU encoder, the all-GPU path (decode, scale,
 # encode without leaving the GPU), how many encodes the GPU runs at once and
-# the three-quality path, starts MediaMTX and tells the API the box is ready.
+# the several-quality path, starts MediaMTX and tells the API the box is ready.
 #
 # On a home machine RELAY_CACHE_DIR is our volume: the binaries an earlier box
 # installed are taken from there (by the pinned hash they were made from), and
@@ -78,7 +78,7 @@ for f in nvenc_onegpu.c transcode.sh; do
 done
 chmod 755 $R/transcode.sh
 
-# relay-sender: sends the three qualities as one simulcast WebRTC stream and
+# relay-sender: sends the qualities as one simulcast WebRTC stream and
 # uploads the HLS files. Built in the background (Go, its modules and the
 # build take about a minute) while the GPU is tested; from the volume when it
 # has this version. Without it every stream gets one quality, as before.
@@ -141,8 +141,8 @@ fi
 log "all-GPU path: $ZEROCOPY"
 
 # How many encodes the GPU runs at once: GeForce cards stop at 8 for the whole
-# machine, others have no limit (counted up to 12). Each stream with three
-# qualities takes three, so the API puts fewer streams on a GeForce box.
+# machine, others have no limit (counted up to 12). Each stream takes one per
+# quality, so the API puts fewer streams on a box that runs few.
 nvenc_sessions() {
   local pids=() ok=0 p
   for p in $(seq 1 12); do
@@ -177,9 +177,11 @@ umask 077
   printf 'RELAY_ZEROCOPY=%q\n' "$ZEROCOPY"
 } > $R/env
 
-# Three qualities: the sender built, and the real transcode.sh command runs
-# on the test clip (it reads RELAY_LAYERS from the environment while env has
-# none yet).
+# Qualities per stream: 1080p and 720p (3 would add 360p; transcode.sh takes
+# 2 or 3). When the sender built and the real transcode.sh command runs on the
+# test clip (it reads RELAY_LAYERS from the environment while env has none
+# yet); else one.
+QUALITIES=2
 LAYERS=1
 if [ -n "$SENDER_PID" ]; then
   if wait "$SENDER_PID"; then
@@ -188,9 +190,9 @@ if [ -n "$SENDER_PID" ]; then
     log "relay-sender did not build: $(tail -c 300 $R/sender-build.log 2>/dev/null | tr -c '[:alnum:] .,:_()/=-' ' ')"
   fi
 fi
-if [ -x $R/relay-sender ] && [ "$ENCODER" = nvenc ] && [ "$SESSIONS" -ge 3 ] && [ -s $R/zc-test.mp4 ] \
-  && MTX_PATH=s-probe RELAY_LAYERS=3 TRANSCODE_PROBE=$R/zc-test.mp4 $R/transcode.sh; then
-  LAYERS=3
+if [ -x $R/relay-sender ] && [ "$ENCODER" = nvenc ] && [ "$SESSIONS" -ge $QUALITIES ] && [ -s $R/zc-test.mp4 ] \
+  && MTX_PATH=s-probe RELAY_LAYERS=$QUALITIES TRANSCODE_PROBE=$R/zc-test.mp4 $R/transcode.sh; then
+  LAYERS=$QUALITIES
 fi
 rm -f $R/zc-test.mp4
 log "qualities per stream: $LAYERS"

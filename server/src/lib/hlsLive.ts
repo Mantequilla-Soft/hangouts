@@ -29,7 +29,7 @@ import { config } from '../config.js';
  * separate egress from the DVR's on purpose: both are bounded (one per stream)
  * and keeping them apart means stopping a DVR never freezes HLS viewers.
  *
- * An OBS stream on a GPU relay box that sends three qualities needs no egress:
+ * An OBS stream on a GPU relay box that sends several qualities needs no egress:
  * the box uploads them as HLS (lib/relayFeed.ts) and viewers get its master
  * playlist, so the player picks the quality. When the box's files stop and
  * HLS viewers are still there, the egress takes over (and the other way round).
@@ -263,7 +263,7 @@ export function ensureHlsSession(room: string, meta: HlsRoomMeta, log: LogLike):
 
 /**
  * Where this room's live HLS is: the relay box's files while it sends them
- * (`fromBox`: a master playlist, master.m3u8, over three qualities), else this
+ * (`fromBox`: a master playlist, master.m3u8, over its qualities), else this
  * server's egress (one live.m3u8). Null while HLS does not run for the room.
  */
 export function hlsSource(room: string): { dir: string; fromBox: boolean } | null {

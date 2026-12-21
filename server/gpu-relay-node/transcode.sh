@@ -6,14 +6,15 @@
 # (SIGINT to this script) when OBS goes away. One box runs one of these per
 # stream it carries.
 #
-# Three qualities (RELAY_LAYERS=3, set by bootstrap.sh when the box passed the
-# test): ONE ffmpeg decodes once and encodes 1080p, 720p and 360p (capped at
-# the source's height). relay-sender sends the three to the API as simulcast
-# layers of one WebRTC stream (LiveKit gives each viewer the one their
-# connection carries) and uploads the same qualities as HLS files, which the
-# API serves to HLS viewers and keeps for rewind, clips and the replay. A
-# stream that path cannot take (its first run dies within seconds) gets one
-# quality from then on, sent by ffmpeg's own WHIP output, as before.
+# Several qualities (RELAY_LAYERS=2, set by bootstrap.sh when the box passed
+# the test): ONE ffmpeg decodes once and encodes the source's height up to
+# 1080 and 2/3 of it (1080p and 720p; 3 adds 1/3, 360p). relay-sender sends
+# them to the API as simulcast layers of one WebRTC stream (LiveKit gives each
+# viewer the one their connection carries) and uploads the same qualities as
+# HLS files, which the API serves to HLS viewers and keeps for rewind, clips
+# and the replay. A stream that path cannot take (its first run dies within
+# seconds) gets one quality from then on, sent by ffmpeg's own WHIP output,
+# as before.
 #
 # On the GPU the frames never leave it when the box passed the all-GPU test
 # (RELAY_ZEROCOPY=1): NVDEC decodes, scale_cuda scales, NVENC encodes. A
@@ -34,10 +35,11 @@ MAXH=${RELAY_MAX_HEIGHT:-1080}
 KEYS='expr:gte(t,n_forced*2)'
 # Set when this stream's all-GPU run failed once.
 PLAIN=$R/plain-$RID
-# Set when this stream's three-quality run failed once.
+# Set when this stream's several-quality run failed once.
 SINGLE=$R/single-$RID
 SENDER=$R/relay-sender
 LAYERS=${RELAY_LAYERS:-1}
+case "$LAYERS" in 2|3) ;; *) LAYERS=1 ;; esac
 if [ -z "$PROBE" ] && { [ -e "$SINGLE" ] || [ ! -x "$SENDER" ]; }; then LAYERS=1; fi
 # The API asks for one quality with ?q=1 on OBS's WHIP address (MediaMTX
 # passes the query on, URL-encoded): a studio's OBS source, or a stream whose
@@ -78,8 +80,8 @@ LOG=$R/ffmpeg-$RID.log
 [ -n "$PROBE" ] && LOG=$R/probe.log
 STARTED=$SECONDS
 PIDS=()
-if [ "$LAYERS" = 3 ]; then
-  # Eight local ports per stream (three qualities and the sound, with room), from a shared counter.
+if [ "$LAYERS" -gt 1 ]; then
+  # Eight local ports per stream (the qualities and the sound, with room), from a shared counter.
   exec 9>"$R/ports.lock"
   flock 9
   N=$(( $(cat "$R/ports.next" 2>/dev/null || echo 0) % 2000 ))
@@ -92,33 +94,55 @@ if [ "$LAYERS" = 3 ]; then
   rm -rf "$D" && mkdir -p "$D"
   # New segment names on every run: the API and a CDN keep segments by name.
   PFX=$(head -c4 /dev/urandom | od -An -tx1 | tr -d ' \n')
-  # The best quality is the source's height up to MAXH; then 2/3 and 1/3 of it.
-  FC="[0:v]$SCALE=w=-2:h='min(ih,$MAXH)'[t];[t]split=3[v0][s1][s2];[s1]$SCALE=w=-2:h='trunc(ih*2/3/2)*2'[v1];[s2]$SCALE=w=-2:h='trunc(ih/3/2)*2'[v2]"
+  # Quality i: its height (the best is the source's up to MAXH, then 2/3 and
+  # 1/3 of that) and its share of the bitrate.
+  HEIGHT=("min(ih,$MAXH)" 'trunc(ih*2/3/2)*2' 'trunc(ih/3/2)*2')
+  SHARE=(100 45 13)
   RTP="rtpflags=skip_rtcp"
   U="?pkt_size=1150"
-  # One output, five destinations: the three qualities and the sound to the
+  # One output, several destinations: each quality and the sound to the
   # sender as RTP, and the same encodes as HLS (an HLS failure leaves the
-  # stream alone). Each HLS quality needs its own AAC encode. The sound is
-  # put on an even clock first (WebRTC's arrives with jitter), so the HLS
-  # files and the replay have clean timestamps.
-  TEE="[f=rtp:select=\'v:0\':$RTP]rtp://127.0.0.1:$P$U|[f=rtp:select=\'v:1\':$RTP]rtp://127.0.0.1:$((P + 1))$U"
-  TEE+="|[f=rtp:select=\'v:2\':$RTP]rtp://127.0.0.1:$((P + 2))$U|[f=rtp:select=\'a:0\':$RTP]rtp://127.0.0.1:$((P + 3))$U"
-  TEE+="|[f=hls:select=\'v:0,v:1,v:2,a:1,a:2,a:3\':onfail=ignore:hls_time=2:hls_list_size=6"
+  # stream alone). Each HLS quality needs its own AAC encode (a:1 on). The
+  # sound is put on an even clock first (WebRTC's arrives with jitter), so
+  # the HLS files and the replay have clean timestamps.
+  FC="[0:v]$SCALE=w=-2:h='${HEIGHT[0]}'[t];[t]split=$LAYERS[v0]"
+  MAPS=(-map '[v0]')
+  RATES=$(rate "$KBPS" 0)
+  ACODECS=(-c:a:0 libopus -c:a:1 aac)
+  TEE="[f=rtp:select=\'v:0\':$RTP]rtp://127.0.0.1:$P$U"
+  SEL='v:0'
+  VMAP='v:0,a:0'
+  VIDEO="127.0.0.1:$P"
+  for ((i = 1; i < LAYERS; i++)); do
+    FC+="[s$i]"
+    MAPS+=(-map "[v$i]")
+    RATES+=" $(rate $((KBPS * SHARE[i] / 100)) $i)"
+    ACODECS+=(-c:a:$((i + 1)) aac)
+    TEE+="|[f=rtp:select=\'v:$i\':$RTP]rtp://127.0.0.1:$((P + i))$U"
+    SEL+=",v:$i"
+    VMAP+=" v:$i,a:$i"
+    VIDEO+=",127.0.0.1:$((P + i))"
+  done
+  for ((i = 1; i < LAYERS; i++)); do FC+=";[s$i]$SCALE=w=-2:h='${HEIGHT[i]}'[v$i]"; done
+  # The sound: once for the sender (Opus), once per HLS quality (AAC).
+  for ((i = 0; i <= LAYERS; i++)); do MAPS+=(-map 0:a:0); done
+  for ((i = 1; i <= LAYERS; i++)); do SEL+=",a:$i"; done
+  TEE+="|[f=rtp:select=\'a:0\':$RTP]rtp://127.0.0.1:$((P + LAYERS))$U"
+  TEE+="|[f=hls:select=\'$SEL\':onfail=ignore:hls_time=2:hls_list_size=6"
   TEE+=":hls_flags=independent_segments+delete_segments+temp_file:master_pl_name=master.m3u8"
-  TEE+=":hls_segment_filename=$D/${PFX}_%v_%05d.ts:var_stream_map=\'v:0,a:0 v:1,a:1 v:2,a:2\']$D/v%v.m3u8"
+  TEE+=":hls_segment_filename=$D/${PFX}_%v_%05d.ts:var_stream_map=\'$VMAP\']$D/v%v.m3u8"
   if [ -z "$PROBE" ]; then
     RELAY_NODE_TOKEN=$RELAY_NODE_TOKEN "$SENDER" \
       -whip "$RELAY_PUBLIC_BASE/whip/_relay/$RID?enc=$RELAY_ENCODER" \
-      -video "127.0.0.1:$P,127.0.0.1:$((P + 1)),127.0.0.1:$((P + 2))" -audio "127.0.0.1:$((P + 3))" \
+      -video "$VIDEO" -audio "127.0.0.1:$((P + LAYERS))" \
       -hls-dir "$D" -hls-url "$RELAY_PUBLIC_BASE/gpu-relay/feed/$RID" >> "$R/sender-$RID.log" 2>&1 &
     PIDS+=($!)
   fi
-  # shellcheck disable=SC2046
+  # shellcheck disable=SC2046,SC2086
   ffmpeg -hide_banner -loglevel warning -nostats \
-    "${HW[@]}" "${IN[@]}" -filter_complex "$FC" \
-    -map '[v0]' -map '[v1]' -map '[v2]' -map 0:a:0 -map 0:a:0 -map 0:a:0 -map 0:a:0 \
-    "${ENC[@]}" $(rate "$KBPS" 0) $(rate $((KBPS * 45 / 100)) 1) $(rate $((KBPS * 13 / 100)) 2) -force_key_frames:v "$KEYS" \
-    -af aresample=async=1 -c:a:0 libopus -c:a:1 aac -c:a:2 aac -c:a:3 aac -b:a 128k -ar 48000 -ac 2 \
+    "${HW[@]}" "${IN[@]}" -filter_complex "$FC" "${MAPS[@]}" \
+    "${ENC[@]}" $RATES -force_key_frames:v "$KEYS" \
+    -af aresample=async=1 "${ACODECS[@]}" -b:a 128k -ar 48000 -ac 2 \
     -f tee "$TEE" >> "$LOG" 2>&1 &
   PIDS+=($!)
 else
@@ -141,11 +165,11 @@ wait -n "${PIDS[@]}"
 RC=$?
 kill -TERM "${PIDS[@]}" 2>/dev/null
 for p in "${PIDS[@]}"; do while kill -0 "$p" 2>/dev/null; do wait "$p"; done; done
-[ "$LAYERS" = 3 ] && rm -rf "$D"
+[ "$LAYERS" -gt 1 ] && rm -rf "$D"
 [ -n "$PROBE" ] && exit $RC
 if [ "$STOPPED" = 0 ] && [ $((SECONDS - STARTED)) -lt 20 ]; then
-  if [ "$LAYERS" = 3 ]; then
-    echo "three-quality path failed for this stream (exit $RC), the next run sends one quality" >> "$LOG"
+  if [ "$LAYERS" -gt 1 ]; then
+    echo "several-quality path failed for this stream (exit $RC), the next run sends one quality" >> "$LOG"
     : > "$SINGLE"
   elif [ "$ZC" = 1 ]; then
     echo "all-GPU path failed for this stream (exit $RC), the next run decodes the old way" >> "$LOG"

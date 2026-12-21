@@ -9,8 +9,9 @@ import { relayLegForFeed } from './gpuRelay.js';
 /**
  * The GPU relay box's HLS files (gpu-relay-node/transcode.sh, relay-sender).
  *
- * A box that carries a stream in three qualities also uploads them as HLS: a
- * master playlist, one playlist per quality (v0 best, v1, v2) and 2 s
+ * A box that carries a stream in several qualities (1080p and 720p) also
+ * uploads them as HLS: a master playlist, one playlist per quality (v0 best,
+ * v1, and v2 when a box sends three) and 2 s
  * segments, every few seconds (PUT /gpu-relay/feed/:rid/:file). This server
  * keeps them and uses them INSTEAD of encoding its own copies:
  *  - HLS viewers (lib/hlsLive.ts) get the box's master playlist, so the player
