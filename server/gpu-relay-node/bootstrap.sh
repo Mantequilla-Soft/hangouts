@@ -4,9 +4,10 @@
 # started watchdog.sh (the box destroys itself once the API lets it go).
 #
 # Installs MediaMTX and ffmpeg (pinned versions, sha256-checked), builds the
-# NVENC fix for multi-GPU hosts (nvenc_onegpu.c), tests the GPU encoder and
-# the all-GPU path (decode, scale, encode without leaving the GPU), starts
-# MediaMTX and tells the API the box is ready.
+# NVENC fix for multi-GPU hosts (nvenc_onegpu.c) and relay-sender (sender/,
+# with a pinned Go), tests the GPU encoder, the all-GPU path (decode, scale,
+# encode without leaving the GPU), how many encodes the GPU runs at once and
+# the three-quality path, starts MediaMTX and tells the API the box is ready.
 #
 # On a home machine RELAY_CACHE_DIR is our volume: the binaries an earlier box
 # installed are taken from there (by the pinned hash they were made from), and
@@ -25,6 +26,9 @@ MTX_SHA256=654fefeaefacec7af6b439ab918cddef24189111a50a6df23ee29aa0c0c31d13
 # A month-end BtbN build: those are kept, the daily ones are deleted after a while.
 FFMPEG_URL=https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-gpl-8.1.tar.xz
 FFMPEG_SHA256=3bd3f0fbc19de29dc1ab395ca8539cd4f202d6a95be6a7ff7a8e2ddb966f92da
+# Builds relay-sender (sender/main.go); its modules are pinned by sender/go.sum.
+GO_URL=https://go.dev/dl/go1.27.5.linux-amd64.tar.gz
+GO_SHA256=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
 
 R=${RELAY_DIR:-/opt/relay}
 BIN=${RELAY_BIN_DIR:-/usr/local/bin}
@@ -73,6 +77,27 @@ for f in nvenc_onegpu.c transcode.sh; do
   curl -fsS --max-time 30 "$RELAY_PUBLIC_BASE/gpu-relay/node/$f" -o "$R/$f" || { log "fetch of $f failed"; exit 1; }
 done
 chmod 755 $R/transcode.sh
+
+# relay-sender: sends the three qualities as one simulcast WebRTC stream and
+# uploads the HLS files. Built in the background (Go, its modules and the
+# build take about a minute) while the GPU is tested; from the volume when it
+# has this version. Without it every stream gets one quality, as before.
+mkdir -p $R/sender
+SENDER_OK=1
+for f in main.go go.mod go.sum; do
+  curl -fsS --max-time 30 "$RELAY_PUBLIC_BASE/gpu-relay/node/sender-$f" -o "$R/sender/$f" || { log "fetch of sender/$f failed"; SENDER_OK=0; }
+done
+SENDER_KEY="relaysender-$(cat $R/sender/main.go $R/sender/go.mod $R/sender/go.sum 2>/dev/null | sha256sum | cut -c1-16)-$(echo $GO_SHA256 | cut -c1-8)"
+build_sender() {
+  if from_cache "$SENDER_KEY" $R/relay-sender; then echo cached > $R/sender.how; return 0; fi
+  fetch "$GO_URL" "$GO_SHA256" $R/go.tgz && tar xzf $R/go.tgz -C $R && rm -f $R/go.tgz || return 1
+  ( cd $R/sender && CGO_ENABLED=0 GOTOOLCHAIN=local GOPATH=$R/gopath GOCACHE=$R/gocache \
+      $R/go/bin/go build -trimpath -ldflags='-s -w' -o $R/relay-sender . ) > $R/sender-build.log 2>&1 || return 1
+  rm -rf $R/go $R/gopath $R/gocache
+  echo built > $R/sender.how
+}
+SENDER_PID=''
+if [ "$SENDER_OK" = 1 ]; then build_sender & SENDER_PID=$!; fi
 # The NVENC fix, built once per version of its source (gcc only when needed).
 SHIM_KEY="nvencfix-$OS-$(sha256sum $R/nvenc_onegpu.c | cut -c1-16).so"
 if ! from_cache "$SHIM_KEY" $R/libnvenc_onegpu.so; then
@@ -84,11 +109,6 @@ if ! from_cache "$SHIM_KEY" $R/libnvenc_onegpu.so; then
   gcc -shared -fPIC -O2 -o $R/libnvenc_onegpu.so $R/nvenc_onegpu.c -ldl && to_cache $R/libnvenc_onegpu.so "$SHIM_KEY" \
     || log "NVENC fix did not build"
 fi
-# What the volume did for this box: none (no volume), hit (everything from
-# it), filled (it was missing something, now it has it).
-CACHE=none
-if [ -n "$C" ]; then if [ "$MISSES" = 0 ]; then CACHE=hit; else CACHE=filled; fi; fi
-log "volume cache: $CACHE"
 
 # GPU encoder: with the multi-GPU fix, then without; else x264 on the CPU.
 nvenc_ok() {  # $1: where its errors go
@@ -108,8 +128,8 @@ log "encoder: $ENCODER (multi-GPU fix: $SHIM)"
 # GPU (no copies through the CPU, so one box carries more streams). Tested on
 # a real clip; when it fails, transcode.sh decodes the old way.
 zerocopy_ok() {
-  ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=1920x1080:rate=30 -t 1 \
-    -c:v h264_nvenc -preset p4 -y $R/zc-test.mp4 >/dev/null 2>&1 \
+  ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=1920x1080:rate=30 -f lavfi -i sine=sample_rate=48000 -t 2 \
+    -c:v h264_nvenc -preset p4 -c:a aac -y $R/zc-test.mp4 >/dev/null 2>&1 \
   && ffmpeg -hide_banner -loglevel error -hwaccel cuda -hwaccel_output_format cuda -i $R/zc-test.mp4 \
     -vf "scale_cuda=w=-2:h='min(ih,720)'" -c:v h264_nvenc -preset p4 -tune ll -forced-idr 1 -spatial-aq 1 \
     -f null - >/dev/null 2>$R/zc-test.err
@@ -117,9 +137,27 @@ zerocopy_ok() {
 ZEROCOPY=0
 if [ "$ENCODER" = nvenc ]; then
   if [ "$SHIM" = 1 ]; then LD_PRELOAD=$R/libnvenc_onegpu.so zerocopy_ok && ZEROCOPY=1; else zerocopy_ok && ZEROCOPY=1; fi
-  rm -f $R/zc-test.mp4
 fi
 log "all-GPU path: $ZEROCOPY"
+
+# How many encodes the GPU runs at once: GeForce cards stop at 8 for the whole
+# machine, others have no limit (counted up to 12). Each stream with three
+# qualities takes three, so the API puts fewer streams on a GeForce box.
+nvenc_sessions() {
+  local pids=() ok=0 p
+  for p in $(seq 1 12); do
+    ffmpeg -hide_banner -loglevel error -re -f lavfi -i testsrc2=size=320x180:rate=30 -t 2 \
+      -c:v h264_nvenc -preset p1 -f null - >/dev/null 2>&1 &
+    pids+=($!)
+  done
+  for p in "${pids[@]}"; do wait "$p" && ok=$((ok + 1)); done
+  echo $ok
+}
+SESSIONS=0
+if [ "$ENCODER" = nvenc ]; then
+  if [ "$SHIM" = 1 ]; then SESSIONS=$(LD_PRELOAD=$R/libnvenc_onegpu.so nvenc_sessions); else SESSIONS=$(nvenc_sessions); fi
+fi
+log "GPU encodes at once: $SESSIONS"
 # Why NVENC failed, for the API's log: JSON-safe characters only.
 NOTE=''
 if [ "$ENCODER" != nvenc ]; then
@@ -138,6 +176,33 @@ umask 077
   printf 'RELAY_SHIM=%q\n' "$SHIM"
   printf 'RELAY_ZEROCOPY=%q\n' "$ZEROCOPY"
 } > $R/env
+
+# Three qualities: the sender built, and the real transcode.sh command runs
+# on the test clip (it reads RELAY_LAYERS from the environment while env has
+# none yet).
+LAYERS=1
+if [ -n "$SENDER_PID" ]; then
+  if wait "$SENDER_PID"; then
+    [ "$(cat $R/sender.how 2>/dev/null)" = built ] && to_cache $R/relay-sender "$SENDER_KEY"
+  else
+    log "relay-sender did not build: $(tail -c 300 $R/sender-build.log 2>/dev/null | tr -c '[:alnum:] .,:_()/=-' ' ')"
+  fi
+fi
+if [ -x $R/relay-sender ] && [ "$ENCODER" = nvenc ] && [ "$SESSIONS" -ge 3 ] && [ -s $R/zc-test.mp4 ] \
+  && MTX_PATH=s-probe RELAY_LAYERS=3 TRANSCODE_PROBE=$R/zc-test.mp4 $R/transcode.sh; then
+  LAYERS=3
+fi
+rm -f $R/zc-test.mp4
+log "qualities per stream: $LAYERS"
+umask 077
+printf 'RELAY_LAYERS=%q\n' "$LAYERS" >> $R/env
+umask 022
+
+# What the volume did for this box: none (no volume), hit (everything from
+# it), filled (it was missing something, now it has it).
+CACHE=none
+if [ -n "$C" ]; then if [ "$MISSES" = 0 ]; then CACHE=hit; else CACHE=filled; fi; fi
+log "volume cache: $CACHE"
 cat > $R/mediamtx.yml <<EOF
 logLevel: info
 api: no
@@ -190,7 +255,7 @@ done
 for i in $(seq 1 60); do
   code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST \
     -H "Authorization: Bearer $RELAY_NODE_TOKEN" -H 'Content-Type: application/json' \
-    -d "{\"node\":\"$RELAY_NODE_ID\",\"encoder\":\"$ENCODER\",\"note\":\"$NOTE\",\"cache\":\"$CACHE\",\"zerocopy\":$ZEROCOPY}" \
+    -d "{\"node\":\"$RELAY_NODE_ID\",\"encoder\":\"$ENCODER\",\"note\":\"$NOTE\",\"cache\":\"$CACHE\",\"zerocopy\":$ZEROCOPY,\"sessions\":$SESSIONS,\"layers\":$LAYERS}" \
     "$RELAY_PUBLIC_BASE/gpu-relay/node/ready")
   if [ "$code" = 200 ]; then log "ready (http $HTTP_PORT, udp $UDP_PORT)"; break; fi
   if [ "$code" = 401 ] || [ "$code" = 404 ]; then log "the API does not know this box ($code)"; break; fi

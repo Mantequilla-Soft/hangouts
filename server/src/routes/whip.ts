@@ -212,8 +212,9 @@ export const whipRoutes: FastifyPluginAsync = async (fastify) => {
     const auth = request.headers.authorization ?? '';
     const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
     if (!token) return plain(reply, 401, 'Missing node token');
-    const enc = (request.query as { enc?: unknown }).enc;
-    const res = await relayPublish(rid, token, request.body as string, typeof enc === 'string' ? enc : null);
+    const { enc, layers } = request.query as { enc?: unknown; layers?: unknown };
+    const res = await relayPublish(rid, token, request.body as string, typeof enc === 'string' ? enc : null,
+      layers === '3' ? 3 : layers === '2' ? 2 : null);
     if (!res.ok) return plain(reply, res.status, res.message);
     for (const [k, v] of Object.entries(res.headers)) {
       if (k !== 'content-type') reply.header(k, v);

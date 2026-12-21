@@ -16,6 +16,7 @@ import { registerClip, clipView, cropFromMeta } from '../lib/streamClips.js';
 import { vodRecordingOf, vodWindow, VOD_CLIP_SEC } from '../lib/vodClips.js';
 import { notifyClipsReady } from '../lib/clipNotify.js';
 import { readRoomFacts, optionalUser } from '../lib/roomInfo.js';
+import { startBoxDvr, stopBoxDvr } from '../lib/relayFeed.js';
 
 /**
  * DVR: a segmented-HLS egress that records a rolling on-disk buffer while a Pro
@@ -26,6 +27,10 @@ import { readRoomFacts, optionalUser } from '../lib/roomInfo.js';
  * The egress writes .ts segments to a shared local path (the /opt/livekit egress
  * runs on this box), a janitor prunes anything older than the buffer window, and
  * /clip ffmpeg-concats the most recent segments into an MP4 served from /clips.
+ *
+ * An OBS stream on a GPU relay box that uploads its HLS files needs no egress:
+ * the box's best quality is linked into the same kind of folder
+ * (lib/relayFeed.ts), and rewind and clips work on it unchanged.
  */
 const egressClient = new EgressClient(
   config.LIVEKIT_HOST,
@@ -48,8 +53,9 @@ const CLIP_SEC = 30;                   // clip window
 const CLIP_TTL_MS = config.CLIP_KEEP_HOURS * 60 * 60 * 1000;
 const CLIPS_MAX_BYTES = config.CLIPS_DIR_MAX_MB * 1024 * 1024;
 
-// roomName -> active DVR session.
-const active = new Map<string, { egressId: string; dir: string; janitor: NodeJS.Timeout }>();
+// roomName -> active DVR session. fromBox: the segments come from the relay box, no egress.
+interface DvrEntry { egressId: string; dir: string; janitor: NodeJS.Timeout; fromBox?: boolean }
+const active = new Map<string, DvrEntry>();
 
 /** The segment dir of a running DVR session (rewind reads it), or null. */
 export function dvrDirOf(name: string): string | null {
@@ -97,10 +103,11 @@ const paramsSchema = {
 } as const;
 
 /** Stop the janitor + egress and remove the segment dir for one DVR session. */
-async function teardown(name: string, entry: { egressId: string; dir: string; janitor: NodeJS.Timeout }) {
+async function teardown(name: string, entry: DvrEntry) {
   clearInterval(entry.janitor);
   active.delete(name);
-  await egressClient.stopEgress(entry.egressId).catch(() => { /* already completed */ });
+  if (entry.fromBox) stopBoxDvr(name);
+  else await egressClient.stopEgress(entry.egressId).catch(() => { /* already completed */ });
   // The stream is over — no more clips can come from it, so drop the segments.
   await rm(entry.dir, { recursive: true, force: true }).catch(() => { /* raced */ });
   // Its clips are all made now: tell the host and the clippers (bell + push).
@@ -118,9 +125,17 @@ export async function startDvrSession(
   name: string,
   meta: { host?: string; portrait?: boolean },
   log: LogLike,
+  opts: { fromBox?: boolean } = {},
 ): Promise<string> {
   const existing = active.get(name);
   if (existing) return existing.egressId;
+
+  if (opts.fromBox) {
+    const dir = await startBoxDvr(name);
+    const janitor = setInterval(() => void pruneSegments(dir), 30_000);
+    active.set(name, { egressId: '', dir, janitor, fromBox: true });
+    return '';
+  }
 
   const dir = join(DVR_DIR, safeName(name));
   await mkdir(dir, { recursive: true });
@@ -190,6 +205,26 @@ export async function startDvrSession(
 export async function stopDvrSession(name: string): Promise<void> {
   const entry = active.get(name);
   if (entry) await teardown(name, entry);
+}
+
+/** The DVR takes the relay box's files (headless streams). */
+export function dvrFromBox(name: string): boolean {
+  return active.get(name)?.fromBox === true;
+}
+
+/**
+ * The relay box's files stopped mid-stream: the DVR goes on with its own
+ * egress. Rewind starts over from now; the stream is not over, so no "clips
+ * are ready" notice (that is teardown's).
+ */
+export async function moveDvrToServer(name: string, meta: { host?: string; portrait?: boolean }, log: LogLike): Promise<void> {
+  const entry = active.get(name);
+  if (!entry?.fromBox) return;
+  clearInterval(entry.janitor);
+  active.delete(name);
+  stopBoxDvr(name);
+  await rm(entry.dir, { recursive: true, force: true }).catch(() => { /* raced */ });
+  await startDvrSession(name, meta, log);
 }
 
 export type DvrCut =

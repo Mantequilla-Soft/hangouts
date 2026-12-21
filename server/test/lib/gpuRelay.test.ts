@@ -1079,3 +1079,87 @@ describe('home machines', () => {
     expect(gr._homesForTests()[0].failures).toBe(1);
   });
 });
+
+describe('three qualities from the box', () => {
+  const ready3 = async (sessions: number) => {
+    gr.ensureNode('badadib');
+    await gr._settleForTests();
+    const n = gr._nodesForTests().find((x) => x.owner === 'badadib')!;
+    bootInstance(n.instanceId!);
+    expect(await gr.nodeReady(n.id, tokenOf(), 'nvenc', '', { sessions, layers: 3 })).toBe('ok');
+    await gr._tickForTests();
+    return n;
+  };
+  const open = (n: gr.RelayNode, owner: string, room: string, kind?: 'template' | 'studio') =>
+    gr.openRelayLeg(n, { owner, roomName: room, streamKey: 'LKKEY', offerSdp: 'v=0', ...(kind ? { kind } : {}) });
+
+  it('a box that makes three qualities takes as many streams as its GPU has encoders for', async () => {
+    Object.assign(config, { GPU_RELAY_USERS: new Set(['badadib', 'alice', 'bob']) });
+    const n = await ready3(8);
+    expect(n).toMatchObject({ layers: 3, sessions: 8 });
+    // 8 encoders (a GeForce card) at 3 each: 2 streams, though 4 are allowed.
+    expect(gr.boxCapacity(n)).toBe(2);
+    expect((await open(n, 'badadib', 'r1')).ok).toBe(true);
+    expect((await open(n, 'alice', 'r2')).ok).toBe(true);
+    expect((await open(n, 'bob', 'r3')).ok).toBe(false);
+  });
+
+  it('capacity: GPU_RELAY_STREAMS_PER_BOX for one quality or an unknown count, never below 1', () => {
+    expect(gr.boxCapacity({ layers: 1, sessions: 8 })).toBe(4);
+    expect(gr.boxCapacity({ layers: 3, sessions: null })).toBe(4);
+    expect(gr.boxCapacity({ layers: null, sessions: null })).toBe(4);
+    expect(gr.boxCapacity({ layers: 3, sessions: 64 })).toBe(4);
+    expect(gr.boxCapacity({ layers: 3, sessions: 2 })).toBe(1);
+  });
+
+  it('takes only 3 as three qualities, and a sane encoder count', async () => {
+    gr.ensureNode('badadib');
+    await gr._settleForTests();
+    const n = gr._nodesForTests()[0];
+    bootInstance(n.instanceId!);
+    await gr.nodeReady(n.id, tokenOf(), 'nvenc', '', { sessions: 9999, layers: 7 });
+    expect(n).toMatchObject({ layers: 1, sessions: 64 });
+  });
+
+  it('the box\'s file uploads are checked against the stream\'s leg and the node token', async () => {
+    const n = await ready3(12);
+    const r = await open(n, 'badadib', 'r1');
+    if (!r.ok) throw new Error('expected ok');
+    expect(gr.relayLegForFeed(r.rid, tokenOf())).toEqual({ roomName: 'r1', kind: 'template' });
+    expect(gr.relayLegForFeed(r.rid, 'stolen')).toBe(401);
+    expect(gr.relayLegForFeed('x'.repeat(24), tokenOf())).toBe(404);
+    expect(gr.relayLegHasFeed(r.rid)).toBe(true);
+    expect(gr.relayLegHasFeed('x'.repeat(24))).toBe(false);
+  });
+
+  it('one quality for a studio\'s OBS source or an ingress that re-encodes: the box is told, and a box that offers more is refused', async () => {
+    const n = await ready3(12);
+    const posted = () => fetchMock.mock.calls.filter(([u]) => String(u).startsWith('http://192.0.2.37:38921/s-')).map(([u]) => String(u));
+    const tpl = await open(n, 'badadib', 'r1');
+    const studio = await open(n, 'badadib', 'r2', 'studio');
+    const reenc = await gr.openRelayLeg(n, { owner: 'badadib', roomName: 'r3', streamKey: 'LKKEY', offerSdp: 'v=0', single: true });
+    if (!tpl.ok || !studio.ok || !reenc.ok) throw new Error('expected ok');
+    expect(posted()).toEqual([
+      `http://192.0.2.37:38921/s-${tpl.rid}/whip`,
+      `http://192.0.2.37:38921/s-${studio.rid}/whip?q=1`,
+      `http://192.0.2.37:38921/s-${reenc.rid}/whip?q=1`,
+    ]);
+    expect([tpl.rid, studio.rid, reenc.rid].map((r) => gr.relayLegHasFeed(r))).toEqual([true, false, false]);
+    expect(await gr.relayPublish(studio.rid, tokenOf(), 'v=0', 'nvenc', 3)).toMatchObject({ ok: false, status: 409 });
+    expect((await gr.relayPublish(studio.rid, tokenOf(), 'v=0', 'nvenc', null)).ok).toBe(true);
+    expect((await gr.relayPublish(tpl.rid, tokenOf(), 'v=0', 'nvenc', 3)).ok).toBe(true);
+    // Picked up again after a restart: the same rule.
+    expect(gr.adoptRelayLeg({ rid: 'S'.repeat(24), nodeId: n.id, owner: 'badadib', roomName: 'r4', streamKey: 'K', kind: 'studio' })).toBe(true);
+    expect(gr.relayLegHasFeed('S'.repeat(24))).toBe(false);
+    expect(gr.adoptRelayLeg({ rid: 'T'.repeat(24), nodeId: n.id, owner: 'badadib', roomName: 'r5', streamKey: 'K' })).toBe(true);
+    expect(gr.relayLegHasFeed('T'.repeat(24))).toBe(true);
+  });
+
+  it('a box with one quality sends no files', async () => {
+    const n = await readyNode();
+    const r = await open(n, 'badadib', 'r1');
+    if (!r.ok) throw new Error('expected ok');
+    expect(n.layers).toBe(1);
+    expect(gr.relayLegHasFeed(r.rid)).toBe(false);
+  });
+});

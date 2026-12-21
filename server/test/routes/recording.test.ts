@@ -787,6 +787,73 @@ describe('headless helpers', () => {
   });
 });
 
+describe('a replay from the GPU relay box\'s files', () => {
+  const built = { filePath: '/tmp/livekit-recordings/alice-rec1234-1.mp4', duration: 95 };
+  const startFromBox = (join = vi.fn().mockResolvedValue(built), opts: Record<string, unknown> = {}) => {
+    const finisher = vi.fn().mockResolvedValue(join);
+    return { finisher, join, started: rec.startStandaloneVod(ROOM, STANDALONE, { publish: true, download: false, owner: 'alice', fromBox: finisher, ...opts }, { warn: vi.fn() }) };
+  };
+
+  it('starts no egress, and at the end publishes the joined file after its clips', async () => {
+    const { finisher, join, started } = startFromBox();
+    expect(await started).toEqual({ egressId: '', filepath: '' });
+    expect(egress.startTrackCompositeEgress).not.toHaveBeenCalled();
+    expect(egress.startRoomCompositeEgress).not.toHaveBeenCalled();
+    expect(rec.isRecording(ROOM)).toBe(true);
+    expect(vodClips.noteVodRecording).toHaveBeenCalledWith(ROOM, { maxMs: null });
+    const order: string[] = [];
+    vodClips.cutPendingClips.mockImplementation(async () => { order.push('clips'); return { ready: 0, unavailable: 0 }; });
+    vi.mocked(vod.publishRecordingToVod).mockImplementation(async () => { order.push('upload'); });
+    await rec.stopStandaloneVod(ROOM);
+    expect(finisher).toHaveBeenCalledTimes(1);
+    expect(rec.isRecording(ROOM)).toBe(false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(join).toHaveBeenCalledTimes(1);
+    expect(vodClips.cutPendingClips).toHaveBeenCalledWith(ROOM, built.filePath, 95);
+    expect(vod.publishRecordingToVod).toHaveBeenCalledWith(expect.objectContaining({ filePath: built.filePath, duration: 95, owner: 'alice', title: 'My stream' }));
+    expect(order).toEqual(['clips', 'upload']);
+    expect(fsp.unlink).toHaveBeenCalledWith(built.filePath);
+    expect(egress.stopEgress).not.toHaveBeenCalled();
+  });
+
+  it('nothing was recorded: nothing is published', async () => {
+    const { started } = startFromBox(vi.fn().mockResolvedValue(null));
+    await started;
+    await rec.stopStandaloneVod(ROOM);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vod.publishRecordingToVod).not.toHaveBeenCalled();
+  });
+
+  it('the free cap timer is left to the stream (no egress to cut)', async () => {
+    const { finisher, started } = startFromBox(undefined, { maxMs: 30 * 60 * 1000 });
+    await started;
+    await vi.advanceTimersByTimeAsync(32 * 60 * 1000);
+    expect(finisher).not.toHaveBeenCalled();
+    expect(rec.isRecording(ROOM)).toBe(true);
+  });
+
+  it('POST /record/stop finishes it in the background and says it is publishing', async () => {
+    setRoom(STANDALONE);
+    const { started } = startFromBox();
+    await started;
+    const res = await stopRec();
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ status: 'publishing', publishStatusUrl: `/rooms/${ROOM}/record/publish-status` });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vod.publishRecordingToVod).toHaveBeenCalledTimes(1);
+    expect(egress.stopEgress).not.toHaveBeenCalled();
+  });
+
+  it('startVodEgress records the program without the publish bookkeeping; stopVodEgress takes its final file', async () => {
+    const part = await rec.startVodEgress(ROOM, { host: 'alice' }, { warn: vi.fn() });
+    expect(part).toEqual({ egressId: 'EG_1', filepath: expect.stringMatching(new RegExp(`^/tmp/livekit-recordings/${ROOM}-\\d+\\.mp4$`)) });
+    expect(rec.isRecording(ROOM)).toBe(false);
+    expect(await rec.stopVodEgress('EG_1', part.filepath)).toEqual({ filePath: '/tmp/livekit-recordings/EG_1.mp4', duration: 12 });
+    egress.stopEgress.mockRejectedValueOnce(new Error('gone'));
+    expect(await rec.stopVodEgress('EG_1', part.filepath)).toEqual({ filePath: part.filepath, duration: 0 });
+  });
+});
+
 describe('audio upload to audio.3speak.tv', () => {
   const upload = (payload: Record<string, unknown>, headers = auth) =>
     app.inject({ method: 'POST', url: `/rooms/${ROOM}/record/upload`, headers, payload });

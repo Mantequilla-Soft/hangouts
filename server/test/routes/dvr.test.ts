@@ -31,6 +31,11 @@ vi.mock('../../src/lib/livekit.js', () => ({
   roomService: { listRooms: vi.fn(), listParticipants: vi.fn(), updateRoomMetadata: vi.fn(), deleteRoom: vi.fn() },
 }));
 vi.mock('../../src/lib/users.js', () => ({ isUserBanned: vi.fn(), isUserPremium: vi.fn() }));
+const box = vi.hoisted(() => ({
+  startBoxDvr: vi.fn(async (room: string) => `/tmp/livekit-recordings/relay-dvr/${room}`),
+  stopBoxDvr: vi.fn(),
+}));
+vi.mock('../../src/lib/relayFeed.js', () => box);
 
 const ROOM = 'alice-dvr1234';
 const DVR_DIR = '/tmp/livekit-recordings/dvr';
@@ -435,6 +440,44 @@ describe('DVR stop and status', () => {
     await dvr.stopDvrSession(ROOM);
     expect(egress.stopEgress).toHaveBeenCalledWith('EG_track');
     expect(await dvrStatus()).toEqual({ recording: false });
+  });
+});
+
+describe('DVR from a GPU relay box', () => {
+  const BOX_DIR = `/tmp/livekit-recordings/relay-dvr/${ROOM}`;
+  beforeEach(() => { box.startBoxDvr.mockClear(); box.stopBoxDvr.mockClear(); });
+
+  it('takes the box\'s files: no egress, rewind and clips read its folder, teardown stops the take', async () => {
+    expect(await dvr.startDvrSession(ROOM, { host: 'alice' }, console, { fromBox: true })).toBe('');
+    expect(box.startBoxDvr).toHaveBeenCalledWith(ROOM);
+    expect(egress.startTrackCompositeEgress).not.toHaveBeenCalled();
+    expect(dvr.dvrDirOf(ROOM)).toBe(BOX_DIR);
+    expect(dvr.dvrFromBox(ROOM)).toBe(true);
+    // The janitor prunes the box's segments too.
+    disk[BOX_DIR] = { 'ab12cd34_0_00001.ts': Date.now() - 10 * 60_000, 'index.m3u8': Date.now() };
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(fsp.unlink).toHaveBeenCalledWith(`${BOX_DIR}/ab12cd34_0_00001.ts`);
+    expect(fsp.unlink).not.toHaveBeenCalledWith(`${BOX_DIR}/index.m3u8`);
+
+    await dvr.stopDvrSession(ROOM);
+    expect(box.stopBoxDvr).toHaveBeenCalledWith(ROOM);
+    expect(egress.stopEgress).not.toHaveBeenCalled();
+    expect(fsp.rm).toHaveBeenCalledWith(BOX_DIR, { recursive: true, force: true });
+    expect(dvr.dvrFromBox(ROOM)).toBe(false);
+  });
+
+  it('the box\'s files stopped: the DVR moves to its own egress and keeps running', async () => {
+    await dvr.startDvrSession(ROOM, { host: 'alice' }, console, { fromBox: true });
+    await dvr.moveDvrToServer(ROOM, { host: 'alice' }, console);
+    expect(box.stopBoxDvr).toHaveBeenCalledWith(ROOM);
+    expect(fsp.rm).toHaveBeenCalledWith(BOX_DIR, { recursive: true, force: true });
+    expect(egress.startTrackCompositeEgress).toHaveBeenCalledTimes(1);
+    expect(dvr.dvrDirOf(ROOM)).toBe(SEG_DIR);
+    expect(dvr.dvrFromBox(ROOM)).toBe(false);
+    expect(await dvrStatus()).toEqual({ recording: true });
+    // A second call (already on the server) changes nothing.
+    await dvr.moveDvrToServer(ROOM, { host: 'alice' }, console);
+    expect(egress.startTrackCompositeEgress).toHaveBeenCalledTimes(1);
   });
 });
 

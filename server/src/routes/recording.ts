@@ -52,6 +52,12 @@ interface PendingVod {
   publish: boolean;
   /** Offer the recording to the host as a file download. */
   download: boolean;
+  /**
+   * Recorded from the GPU relay box's files, not an egress (lib/relayFeed.ts):
+   * stops what still records (a server part) and returns the join, which
+   * makes the MP4 (null: nothing was recorded).
+   */
+  fromBox?: () => Promise<() => Promise<{ filePath: string; duration: number } | null>>;
 }
 const pendingVods = new Map<string, PendingVod>();
 
@@ -79,6 +85,22 @@ async function finishAndPublishVod(
   // watchdog calling deleteRoom on every sweep forever.
   const alreadyPublished = hasPublish(roomName);
 
+  if (pending.fromBox) {
+    // Nothing to stop but a server part (the box's files are on disk); the
+    // join and the publish run on like any publish.
+    const join = await pending.fromBox().catch(() => async () => null);
+    activeRecordings.delete(roomName);
+    hostLastSeen.delete(roomName);
+    const finish = async () => {
+      const built = await join().catch(() => null);
+      if (!built) return;
+      await publishFile(roomName, pending, alreadyPublished, built.filePath, built.duration);
+    };
+    if (opts?.background) { void finish().catch(() => { /* state map carries the error */ }); return; }
+    await finish();
+    return;
+  }
+
   let filePath = opts?.filePath || pending.filepath;
   let duration = opts?.duration ?? 0;
   if (opts?.stopEgress !== false) {
@@ -92,43 +114,39 @@ async function finishAndPublishVod(
   activeRecordings.delete(roomName);
   hostLastSeen.delete(roomName);
 
+  if (opts?.background) {
+    // The upload can take many minutes; its progress is in the publish-state map.
+    void publishFile(roomName, pending, alreadyPublished, filePath, duration).catch(() => { /* state map carries the error */ });
+    return;
+  }
+  await publishFile(roomName, pending, alreadyPublished, filePath, duration);
+}
+
+/** Cut the stream's pending clips from the recording, then publish it as the VOD (when asked for, and not done yet). */
+async function publishFile(roomName: string, pending: PendingVod, alreadyPublished: boolean, filePath: string, duration: number): Promise<void> {
   // Clips of a stream without the Pro DVR wait for this file (lib/vodClips.ts):
   // cut them first (stream copy, time-boxed), then publish. A clip that fails
   // is marked unavailable; it never stops or breaks the VOD.
-  const clipsFirst = () => cutPendingClips(roomName, filePath, duration).catch(() => undefined);
-  if (!pending.publish || alreadyPublished) {
-    if (opts?.background) void clipsFirst(); else await clipsFirst();
-    return;
+  await cutPendingClips(roomName, filePath, duration).catch(() => undefined);
+  if (!pending.publish || alreadyPublished) return;
+  await publishRecordingToVod({
+    filePath,
+    roomName,
+    owner: pending.owner,
+    title: pending.title,
+    description: pending.description,
+    tags: pending.tags,
+    thumbnailUrl: pending.thumbnailUrl,
+    duration,
+  });
+  // Reclaim disk now for a publish-ONLY recording: the embed service has its
+  // own copy and nothing else needs this file. When a download was ALSO
+  // requested we leave it — the download endpoint + the 1h pendingDownloads
+  // sweeper own its lifetime — and the /opt/livekit egress-janitor (2-day
+  // retention, plus a low-disk emergency stop) is the backstop for everything.
+  if (!pending.download) {
+    await unlink(filePath).catch(() => { /* already gone */ });
   }
-  const publish = async () => {
-    await clipsFirst();
-    await publishRecordingToVod({
-      filePath,
-      roomName,
-      owner: pending.owner,
-      title: pending.title,
-      description: pending.description,
-      tags: pending.tags,
-      thumbnailUrl: pending.thumbnailUrl,
-      duration,
-    });
-    // Reclaim disk now for a publish-ONLY recording: the embed service has its
-    // own copy and nothing else needs this file. When a download was ALSO
-    // requested we leave it — the download endpoint + the 1h pendingDownloads
-    // sweeper own its lifetime — and the /opt/livekit egress-janitor (2-day
-    // retention, plus a low-disk emergency stop) is the backstop for everything.
-    if (!pending.download) {
-      await unlink(filePath).catch(() => { /* already gone */ });
-    }
-  };
-  // Background: the caller (headless teardown) only needs the egress STOPPED
-  // before it deletes the room; the upload can take many minutes and its
-  // progress is tracked in the publish-state map anyway.
-  if (opts?.background) {
-    void publish().catch(() => { /* state map carries the error */ });
-    return;
-  }
-  await publish();
 }
 
 type LogLike = { warn: (obj: unknown, msg?: string) => void };
@@ -143,10 +161,62 @@ type LogLike = { warn: (obj: unknown, msg?: string) => void };
 export async function startStandaloneVod(
   name: string,
   meta: { host?: string; portrait?: boolean; post?: Record<string, unknown>; backgroundImage?: string },
-  opts: { publish: boolean; download: boolean; owner: string; maxMs?: number },
+  opts: {
+    publish: boolean; download: boolean; owner: string; maxMs?: number;
+    /** Recorded from the GPU relay box's files instead of an egress (PendingVod.fromBox). */
+    fromBox?: PendingVod['fromBox'];
+  },
   log: LogLike,
 ): Promise<{ egressId: string; filepath: string }> {
   if (activeRecordings.has(name)) throw new Error('Room is already being recorded');
+  const { egressId, filepath } = opts.fromBox ? { egressId: '', filepath: '' } : await startVodEgress(name, meta, log);
+
+  activeRecordings.set(name, { egressId, mode: 'video', layout: 'single', filepath });
+  // Remember what it takes to publish it — so the crash watchdog can finish
+  // the job even if the host never calls /record/stop.
+  const post = meta.post ?? {};
+  pendingVods.set(name, {
+    egressId,
+    owner: meta.host || opts.owner,
+    title: post.title as string | undefined,
+    description: post.description as string | undefined,
+    tags: Array.isArray(post.tags) ? post.tags as string[] : undefined,
+    thumbnailUrl: (post.thumbnail as string) || meta.backgroundImage || undefined,
+    filepath,
+    publish: opts.publish,
+    download: opts.download,
+    ...(opts.fromBox ? { fromBox: opts.fromBox } : {}),
+  });
+  // Clips of a stream without DVR are cut from this recording when it ends.
+  noteVodRecording(name, { maxMs: opts.maxMs ?? null });
+  hostLastSeen.set(name, Date.now());
+  /* A free host's recording ends at the free stream cap, whatever the client does.
+   * The studio stops the stream there itself; this is what holds when it does not
+   * (an edited client, a tab that never sends /record/stop), and it publishes what
+   * was recorded exactly like a normal stop. A minute of slack so the studio's own
+   * stop, which also publishes, wins in the ordinary case. Only THIS egress: a later
+   * recording in the same room must not be cut by an old timer. A recording from
+   * the relay box belongs to a headless stream, which its own cap ends. */
+  if (opts.maxMs && opts.maxMs > 0 && !opts.fromBox) {
+    setTimeout(() => {
+      if (pendingVods.get(name)?.egressId !== egressId) return;
+      log.warn({ room: name, egressId }, 'free recording cap reached; stopping and publishing');
+      void finishAndPublishVod(name, { stopEgress: true, background: true }).catch(() => { /* watchdog retries */ });
+    }, opts.maxMs + 60_000).unref?.();
+  }
+  return { egressId, filepath };
+}
+
+/**
+ * Start the egress that records a standalone stream's program into an MP4,
+ * without the publish bookkeeping: startStandaloneVod's recorder, and the
+ * rest of a relay-box recording whose box stopped (lib/relayFeed.ts).
+ */
+export async function startVodEgress(
+  name: string,
+  meta: { host?: string; portrait?: boolean },
+  log: LogLike,
+): Promise<{ egressId: string; filepath: string }> {
   const filepath = `/tmp/livekit-recordings/${name}-${Date.now()}.mp4`;
   const portrait = meta.portrait === true;
   const output = new EncodedFileOutput({ fileType: EncodedFileType.MP4, filepath });
@@ -214,39 +284,17 @@ export async function startStandaloneVod(
     });
   }
 
-  activeRecordings.set(name, { egressId: info.egressId, mode: 'video', layout: 'single', filepath });
-  // Remember what it takes to publish it — so the crash watchdog can finish
-  // the job even if the host never calls /record/stop.
-  const post = meta.post ?? {};
-  pendingVods.set(name, {
-    egressId: info.egressId,
-    owner: meta.host || opts.owner,
-    title: post.title as string | undefined,
-    description: post.description as string | undefined,
-    tags: Array.isArray(post.tags) ? post.tags as string[] : undefined,
-    thumbnailUrl: (post.thumbnail as string) || meta.backgroundImage || undefined,
-    filepath,
-    publish: opts.publish,
-    download: opts.download,
-  });
-  // Clips of a stream without DVR are cut from this recording when it ends.
-  noteVodRecording(name, { maxMs: opts.maxMs ?? null });
-  hostLastSeen.set(name, Date.now());
-  /* A free host's recording ends at the free stream cap, whatever the client does.
-   * The studio stops the stream there itself; this is what holds when it does not
-   * (an edited client, a tab that never sends /record/stop), and it publishes what
-   * was recorded exactly like a normal stop. A minute of slack so the studio's own
-   * stop, which also publishes, wins in the ordinary case. Only THIS egress: a later
-   * recording in the same room must not be cut by an old timer. */
-  if (opts.maxMs && opts.maxMs > 0) {
-    const egressId = info.egressId;
-    setTimeout(() => {
-      if (pendingVods.get(name)?.egressId !== egressId) return;
-      log.warn({ room: name, egressId }, 'free recording cap reached; stopping and publishing');
-      void finishAndPublishVod(name, { stopEgress: true, background: true }).catch(() => { /* watchdog retries */ });
-    }, opts.maxMs + 60_000).unref?.();
-  }
   return { egressId: info.egressId, filepath };
+}
+
+/** Stop a startVodEgress recorder and take its finished file (the start's path when the egress is gone). */
+export async function stopVodEgress(egressId: string, filepath: string): Promise<{ filePath: string; duration: number }> {
+  try {
+    const info = await egressClient.stopEgress(egressId);
+    return { filePath: info.fileResults?.[0]?.filename || filepath, duration: Number(info.fileResults?.[0]?.duration || 0) / 1e9 };
+  } catch {
+    return { filePath: filepath, duration: 0 };
+  }
 }
 
 /**
@@ -537,6 +585,16 @@ export const recordingRoutes: FastifyPluginAsync = async (fastify) => {
     const rec = activeRecordings.get(name);
     if (!rec) {
       return reply.badRequest('Room is not being recorded');
+    }
+    // Recorded from the relay box's files: no egress to stop, the replay is
+    // joined and published in the background (stopStandaloneVod's path).
+    if (pendingVods.get(name)?.fromBox) {
+      const publishing = pendingVods.get(name)!.publish && !hasPublish(name);
+      await finishAndPublishVod(name, { background: true });
+      return reply.send({
+        egressId: rec.egressId, status: publishing ? 'publishing' : 'stopped', mode: rec.mode, layout: rec.layout, duration: 0,
+        publishStatusUrl: publishing ? `/rooms/${encodeURIComponent(name)}/record/publish-status` : undefined,
+      });
     }
 
     // An egress that already ended on LiveKit's side (egress crash, disk full,

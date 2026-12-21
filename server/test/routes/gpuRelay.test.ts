@@ -18,6 +18,12 @@ vi.mock('../../src/lib/vastClient.js', () => ({
   destroyInstance: vi.fn().mockResolvedValue(true),
 }));
 
+const putFeedFile = vi.hoisted(() => vi.fn());
+vi.mock('../../src/lib/relayFeed.js', async (orig) => ({
+  ...(await orig<typeof import('../../src/lib/relayFeed.js')>()),
+  putFeedFile,
+}));
+
 let app: FastifyInstance;
 let n = 0;
 const ip = () => `10.7.${Math.floor(++n / 250)}.${n % 250 + 1}`;
@@ -71,10 +77,11 @@ describe('GET /gpu-relay/node/:file', () => {
     expect(res.statusCode).toBe(200);
     expect(res.body).toContain('MTX_SHA256=');
     expect(res.body).toContain('FFMPEG_SHA256=');
-    for (const f of ['transcode.sh', 'nvenc_onegpu.c', 'watchdog.sh']) {
+    for (const f of ['transcode.sh', 'nvenc_onegpu.c', 'watchdog.sh', 'sender-main.go', 'sender-go.mod', 'sender-go.sum']) {
       expect((await app.inject({ method: 'GET', url: `/gpu-relay/node/${f}`, remoteAddress: ip() })).statusCode).toBe(200);
     }
-    for (const f of ['..%2Fsrc%2Fconfig.ts', 'env', '.env']) {
+    expect((await app.inject({ method: 'GET', url: '/gpu-relay/node/sender-go.mod', remoteAddress: ip() })).body).toContain('module relay-sender');
+    for (const f of ['..%2Fsrc%2Fconfig.ts', 'env', '.env', 'main.go', 'sender%2Fmain.go']) {
       expect((await app.inject({ method: 'GET', url: `/gpu-relay/node/${f}`, remoteAddress: ip() })).statusCode).toBe(404);
     }
   });
@@ -87,6 +94,34 @@ describe('POST /gpu-relay/node/ready', () => {
     expect((await post({ encoder: 'nvenc' })).statusCode).toBe(400);
     expect((await post({ node: 'abc123', encoder: 'nvenc' }, '')).statusCode).toBe(400);
     expect((await post({ node: 'abc123', encoder: 'nvenc' })).statusCode).toBe(404);
+  });
+});
+
+describe('PUT /gpu-relay/feed/:rid/:file', () => {
+  const RID = 'R'.repeat(24);
+  const put = (url: string, auth = 'Bearer node-token', body: Buffer | string = Buffer.from('TS'), type = 'video/mp2t') =>
+    app.inject({ method: 'PUT', url, headers: { authorization: auth, 'content-type': type }, payload: body, remoteAddress: ip() });
+
+  it('404 while the relay is off, for a bad stream id, and 401 without a token', async () => {
+    putFeedFile.mockReset();
+    expect((await put(`/gpu-relay/feed/${RID}/v0.m3u8`)).statusCode).toBe(404);
+    relayOn();
+    expect((await put('/gpu-relay/feed/short/v0.m3u8')).statusCode).toBe(404);
+    expect((await put(`/gpu-relay/feed/${RID}/v0.m3u8`, '')).statusCode).toBe(401);
+    expect(putFeedFile).not.toHaveBeenCalled();
+  });
+
+  it('hands the raw bytes and the token to the feed, and answers with its status', async () => {
+    relayOn();
+    putFeedFile.mockReset().mockResolvedValueOnce({ status: 204 }).mockResolvedValueOnce({ status: 404, message: 'no_such_stream' });
+    const seg = Buffer.from([0x47, 0x00, 0x11, 0xff]);
+    const ok = await put(`/gpu-relay/feed/${RID}/ab12cd34_0_00001.ts`, 'Bearer node-token', seg);
+    expect(ok.statusCode).toBe(204);
+    expect(putFeedFile).toHaveBeenCalledWith(RID, 'node-token', 'ab12cd34_0_00001.ts', seg);
+    const pl = await put(`/gpu-relay/feed/${RID}/v0.m3u8`, 'Bearer node-token', '#EXTM3U\n', 'application/vnd.apple.mpegurl');
+    expect(pl.statusCode).toBe(404);
+    expect(pl.json()).toEqual({ error: 'no_such_stream' });
+    expect(Buffer.isBuffer(putFeedFile.mock.calls[1][3])).toBe(true);
   });
 });
 

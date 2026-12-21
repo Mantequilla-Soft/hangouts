@@ -95,6 +95,10 @@ export interface RelayNode {
   volume: 'attached' | 'created' | null;
   /** What the volume did for the box's setup (none, hit, filled), as it reported. */
   cache: string | null;
+  /** Qualities per stream the box sends (3: simulcast + HLS files; 1: as before), as it reported. */
+  layers: number | null;
+  /** GPU encodes the box runs at once (GeForce: 8 for the machine), as it measured. */
+  sessions: number | null;
   createdAt: number;
   phaseAt: number;
   rentedAt: number | null;
@@ -122,6 +126,12 @@ interface RelayLeg {
   roomName: string;
   streamKey: string;
   kind: RelayLegKind;
+  /**
+   * The box sends this stream in one quality: a studio's OBS source (the
+   * studio re-encodes it into its own canvas anyway) or a stream whose ingress
+   * re-encodes (LiveKit's ingress takes simulcast only when it forwards).
+   */
+  single: boolean;
   /** The ingress WHIP resource the box's ffmpeg publishes to. */
   ingressResourceUrl: string | null;
   encoder: string | null;
@@ -573,7 +583,7 @@ function newNode(owner: string, region: PoolRegion): RelayNode {
     token,
     encoder: null,
     calledBack: false,
-    home: null, volume: null, cache: null,
+    home: null, volume: null, cache: null, layers: null, sessions: null,
     createdAt: now, phaseAt: now, rentedAt: null, lastUsedAt: now, lastCheckAt: 0,
     attempts: 0, strikes: 0, unreachableSince: null, rttMs: null, lostChecks: 0, error: null,
   };
@@ -1165,6 +1175,17 @@ function usersOf(n: RelayNode, now: number): Set<string> {
 }
 
 /**
+ * Streams one box carries: GPU_RELAY_STREAMS_PER_BOX, fewer when its GPU runs
+ * fewer encodes at once than the streams' qualities need (a GeForce runs 8,
+ * so 2 streams of three qualities). Unknown until the box reports ready.
+ */
+export function boxCapacity(n: Pick<RelayNode, 'layers' | 'sessions'>): number {
+  const cap = config.GPU_RELAY_STREAMS_PER_BOX;
+  if (!n.sessions || !n.layers || n.layers <= 1) return cap;
+  return Math.max(1, Math.min(cap, Math.floor(n.sessions / n.layers)));
+}
+
+/**
  * A box in the region with room for one more streamer: ready ones first, then
  * the fullest (fewer boxes, lower cost). Null when none.
  */
@@ -1175,7 +1196,8 @@ function shareableNode(region: PoolRegion, owner: string, now: number): RelayNod
     if (n.region !== region || (n.phase !== 'ready' && n.phase !== 'booting' && n.phase !== 'renting')) continue;
     const users = usersOf(n, now);
     users.delete(owner);
-    if (users.size >= config.GPU_RELAY_STREAMS_PER_BOX || legsOf(n.id) >= config.GPU_RELAY_STREAMS_PER_BOX) continue;
+    const cap = boxCapacity(n);
+    if (users.size >= cap || legsOf(n.id) >= cap) continue;
     const score = (n.phase === 'ready' ? 1000 : 0) + users.size;
     if (score > bestScore) { best = n; bestScore = score; }
   }
@@ -1233,7 +1255,8 @@ export async function relayNodeForStream(owner: string, premium: boolean, ip?: s
 
 /** POST /gpu-relay/node/ready from the box: its setup is done. */
 export async function nodeReady(
-  nodeId: string, token: string, encoder: string, note = '', extra: { cache?: string; zerocopy?: boolean } = {},
+  nodeId: string, token: string, encoder: string, note = '',
+  extra: { cache?: string; zerocopy?: boolean; sessions?: number; layers?: number } = {},
 ): Promise<'ok' | 'unknown' | 'denied'> {
   const n = nodes.get(nodeId);
   if (!n) return 'unknown';
@@ -1241,10 +1264,14 @@ export async function nodeReady(
   n.calledBack = true;
   n.encoder = /^(nvenc|x264)$/.test(encoder) ? encoder : 'x264';
   n.cache = extra.cache && /^(none|hit|filled)$/.test(extra.cache) ? extra.cache : null;
+  n.layers = extra.layers === 3 ? 3 : 1;
+  n.sessions = typeof extra.sessions === 'number' && Number.isInteger(extra.sessions) && extra.sessions >= 0
+    ? Math.min(extra.sessions, 64) : null;
   // Why the GPU encoder failed, when it did (the box's own test output).
   const why = note.replace(/[^\w .,:()/=-]/g, ' ').slice(0, 200).trim();
   log.info('box reports ready', {
     node: n.id, gpu: n.gpu, encoder: n.encoder, allGpu: extra.zerocopy === true,
+    qualities: n.layers, gpuEncodes: n.sessions, streams: boxCapacity(n),
     setupSec: n.rentedAt ? Math.round((Date.now() - n.rentedAt) / 1000) : null,
     ...(n.volume ? { volume: n.volume, cache: n.cache } : {}), ...(why ? { note: why } : {}),
   });
@@ -1302,23 +1329,26 @@ const PASS_HEADERS = ['content-type', 'etag', 'link', 'accept-patch'];
  */
 export async function openRelayLeg(
   n: RelayNode,
-  o: { owner: string; roomName: string; streamKey: string; offerSdp: string; kind?: RelayLegKind },
+  o: { owner: string; roomName: string; streamKey: string; offerSdp: string; kind?: RelayLegKind; single?: boolean },
 ): Promise<RelayOpen> {
   if (n.phase !== 'ready' || !n.ip || !n.whipPort) return { ok: false };
   // A full box: this stream goes direct (its encoders are all busy).
-  if (legsOf(n.id) >= config.GPU_RELAY_STREAMS_PER_BOX) {
+  if (legsOf(n.id) >= boxCapacity(n)) {
     log.info('box is full, stream goes direct', { node: n.id, owner: o.owner, streams: legsOf(n.id) });
     return { ok: false };
   }
   const rid = randomBytes(18).toString('base64url');
+  const kind = o.kind ?? 'template';
+  const single = o.single === true || kind === 'studio';
   legs.set(rid, {
-    rid, nodeId: n.id, owner: o.owner, roomName: o.roomName, streamKey: o.streamKey, kind: o.kind ?? 'template',
+    rid, nodeId: n.id, owner: o.owner, roomName: o.roomName, streamKey: o.streamKey, kind, single,
     ingressResourceUrl: null, encoder: null, createdAt: Date.now(), publishedAt: null,
   });
   const base = `http://${n.ip}:${n.whipPort}`;
   const resourceAuth = `Basic ${Buffer.from(`${n.pubUser}:${n.pubPass}`).toString('base64')}`;
   try {
-    const res = await fetch(`${base}/s-${rid}/whip`, {
+    // ?q=1: the box's transcode.sh sends one quality (MediaMTX hands it the query).
+    const res = await fetch(`${base}/s-${rid}/whip${single ? '?q=1' : ''}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/sdp', Authorization: resourceAuth },
       body: o.offerSdp,
@@ -1376,11 +1406,15 @@ export async function closeRelayLeg(rid: string, obsResource?: { url: string | n
  * published.
  */
 export function adoptRelayLeg(l: {
-  rid: string; nodeId: string; owner: string; roomName: string; streamKey: string; kind?: RelayLegKind;
+  rid: string; nodeId: string; owner: string; roomName: string; streamKey: string; kind?: RelayLegKind; single?: boolean;
 }): boolean {
   if (!nodes.has(l.nodeId) || legs.has(l.rid)) return false;
   const now = Date.now();
-  legs.set(l.rid, { ...l, kind: l.kind ?? 'template', ingressResourceUrl: null, encoder: null, createdAt: now, publishedAt: now });
+  const kind = l.kind ?? 'template';
+  legs.set(l.rid, {
+    ...l, kind, single: l.single === true || kind === 'studio',
+    ingressResourceUrl: null, encoder: null, createdAt: now, publishedAt: now,
+  });
   assigned.set(l.owner.toLowerCase(), { nodeId: l.nodeId, at: now });
   return true;
 }
@@ -1436,11 +1470,32 @@ function legForToken(rid: string, token: string): { leg: RelayLeg; node: RelayNo
   return { leg, node };
 }
 
+/** The box's HLS upload for leg `rid` (lib/relayFeed.ts): which stream it is, or 401/404. */
+export function relayLegForFeed(rid: string, token: string): { roomName: string; kind: RelayLegKind } | number {
+  const found = legForToken(rid, token);
+  if (typeof found === 'number') return found;
+  return { roomName: found.leg.roomName, kind: found.leg.kind };
+}
+
+/** The leg's box sends three qualities and uploads HLS files: the stream can record from them. */
+export function relayLegHasFeed(rid: string): boolean {
+  const leg = legs.get(rid);
+  const node = leg && !leg.single ? nodes.get(leg.nodeId) : undefined;
+  return node?.layers === 3;
+}
+
 /** POST /whip/_relay/<rid> from the box's ffmpeg: on to the stream's ingress. */
-export async function relayPublish(rid: string, token: string, offerSdp: string, encoder: string | null): Promise<RelayPublishResult> {
+export async function relayPublish(
+  rid: string, token: string, offerSdp: string, encoder: string | null, layers: number | null = null,
+): Promise<RelayPublishResult> {
   const found = legForToken(rid, token);
   if (typeof found === 'number') return { ok: false, status: found, message: found === 401 ? 'Wrong node token' : 'No such relay session' };
   const { leg, node } = found;
+  // A box that did not take ?q=1: refused, so its transcode.sh sends one quality from its next run.
+  if (leg.single && layers !== null && layers > 1) {
+    log.warn('relay offered several qualities for a one-quality stream', { node: node.id, room: leg.roomName });
+    return { ok: false, status: 409, message: 'One quality for this stream' };
+  }
   // ffmpeg restarted: its old connection to the ingress goes first.
   if (leg.ingressResourceUrl) {
     await fetch(leg.ingressResourceUrl, { method: 'DELETE', signal: AbortSignal.timeout(5000) }).catch(() => { /* gone */ });
@@ -1486,7 +1541,7 @@ export async function relayPublish(rid: string, token: string, offerSdp: string,
     const v = res.headers.get(h);
     if (v) headers[h] = v;
   }
-  log.info('relay publishing', { node: node.id, room: leg.roomName, encoder: leg.encoder });
+  log.info('relay publishing', { node: node.id, room: leg.roomName, encoder: leg.encoder, qualities: layers ?? 1 });
   return { ok: true, status: res.status === 200 ? 201 : res.status, answer: preferPublicUdpCandidates(answer), headers };
 }
 
@@ -1587,6 +1642,7 @@ export async function startGpuRelay(): Promise<void> {
         ...rest, unreachableSince: rest.unreachableSince ?? null, rttMs: rest.rttMs ?? null,
         lostChecks: rest.lostChecks ?? 0, id: _id, pubPass, token: null, lastCheckAt: 0,
         region: rest.region ?? defaultRegion(), home: rest.home ?? null, volume: rest.volume ?? null, cache: rest.cache ?? null,
+        layers: rest.layers ?? null, sessions: rest.sessions ?? null,
       };
       // Caught mid-rent: the box may or may not exist; if it does, the stray
       // sweep below destroys it. A box we can no longer talk to is replaced.
