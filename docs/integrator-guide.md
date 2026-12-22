@@ -661,10 +661,11 @@ talks WHIP to `${PUBLIC_WHIP_BASE}/<owner>/<slug>`.
 - Offers are single GPUs from verified hosts, cheapest first with the host's
   bandwidth charges included, up to `GPU_RELAY_MAX_USD_HOUR`. A box that does not
   boot within `GPU_RELAY_BOOT_TIMEOUT_MIN`, cannot be reached from the API, or
-  answers from farther than `GPU_RELAY_MAX_RTT_MS` is destroyed and another machine
-  is tried (4 tries; a failed machine is skipped for 24 hours). Hosts' country
-  labels are often wrong, so offers are pinged before renting when
-  `GPU_RELAY_MAX_RTT_MS` is set.
+  answers from farther than the round-trip limit is destroyed and another machine
+  is tried (4 tries; a failed machine is skipped for 24 hours). The limit is the
+  box's region's (`GPU_RELAY_REGIONS`), or `GPU_RELAY_MAX_RTT_MS` without regions.
+  Hosts' country labels are often wrong, so offers are pinged before renting when
+  there is a limit.
 - A box nobody streams through is destroyed after `GPU_RELAY_IDLE_MIN`, and
   after `GPU_RELAY_MAX_HOURS` in any case; a box carrying a stream is never cut
   off. A ready box that its host stops, or that stops answering while idle, is
@@ -799,7 +800,7 @@ value). Required ones have no default.
 | `GPU_RELAY_MAX_RENTS_PER_DAY` | `12` | Boxes one streamer may rent in 24 hours, replacements included. |
 | `GPU_RELAY_BOOT_TIMEOUT_MIN` | `6` | A box not ready by then is dropped and another machine tried. |
 | `GPU_RELAY_COUNTRIES` | empty | Comma list of ISO country codes for offers; empty = anywhere. |
-| `GPU_RELAY_MAX_RTT_MS` | `0` | Round trip from the API to a box; offers and booted boxes farther away are skipped. `0` = no limit. |
+| `GPU_RELAY_MAX_RTT_MS` | `0` | Round trip from the API to a box; offers and booted boxes farther away are skipped. `0` = no limit. Only without `GPU_RELAY_REGIONS`: with regions, each region's own limit applies. |
 | `GPU_RELAY_VIDEO_KBPS` | `6000` | Video bitrate the box sends on. |
 | `GPU_RELAY_STREAMS_PER_BOX` | `4` | Streamers who share one box (1 to 8); fewer on a box whose GPU runs too few encodes for its streams' qualities. |
 | `GPU_RELAY_REGIONS` | empty | Regions to rent in with each one's round-trip limit in ms (`eu:180,us:90,asia:320`; `0` = no limit). Empty = one pool anywhere, with `GPU_RELAY_MAX_RTT_MS`. `GPU_RELAY_COUNTRIES`, when set, still applies on top. |

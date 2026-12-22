@@ -188,6 +188,7 @@ const envSchema = z.object({
   // vast's location labels are not reliable (a "Poland" box answered from
   // China and another at 180 ms from Helsinki). A box farther than this from
   // this server (round trip, ms) is dropped for the next offer. 0 = no limit.
+  // Only without GPU_RELAY_REGIONS: with regions, each region's own limit.
   GPU_RELAY_MAX_RTT_MS: z.coerce.number().int().min(0).max(2000).default(0),
   // Video bitrate the box re-encodes to, in kbps.
   GPU_RELAY_VIDEO_KBPS: z.coerce.number().int().min(1000).max(20000).default(6000),

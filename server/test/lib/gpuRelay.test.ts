@@ -920,6 +920,44 @@ describe('regions', () => {
     // 3 is too far; 2 costs a cent more than 1 but is 45 ms closer (worth 1.35 cents).
     expect(fake.created[0].offerId).toBe(2);
   });
+
+  it("a box that reports ready is held to its own region's round-trip limit, not GPU_RELAY_MAX_RTT_MS", async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const slow = vi.spyOn(performance, 'now');
+    let t = 0;
+    slow.mockImplementation(() => (t += 200)); // every probe of the box: 100 ms
+    gr._setPingForTests(async () => 10); // the offers answer the ping from close by
+    try {
+      // A global limit left from the one-pool days; the us region has none: the box is fine there.
+      Object.assign(config, { GPU_RELAY_REGIONS: [{ region: 'us', maxRttMs: 0 }], GPU_RELAY_MAX_RTT_MS: 50 });
+      const n = gr.ensureNode('badadib')!;
+      await gr._settleForTests();
+      bootInstance(n.instanceId!);
+      await gr.nodeReady(n.id, tokenOf(0), 'nvenc');
+      await gr._tickForTests();
+      expect(n.region).toBe('us');
+      expect(n.phase).toBe('ready');
+      expect(n.rttMs).toBe(100);
+      expect(fake.destroyed).toHaveLength(0);
+
+      // The region's own limit is kept: a box past it goes, though the global limit is off.
+      gr._resetGpuRelayForTests();
+      fake.instances.clear(); fake.created.length = 0;
+      Object.assign(config, { GPU_RELAY_REGIONS: [{ region: 'us', maxRttMs: 60 }], GPU_RELAY_MAX_RTT_MS: 0 });
+      fake.offers.push(offer({ id: 5, machine_id: 55, geolocation: 'Oregon, US', dph_total: 0.095 }));
+      const m = gr.ensureNode('badadib')!;
+      await gr._settleForTests();
+      bootInstance(m.instanceId!);
+      await gr.nodeReady(m.id, tokenOf(0), 'nvenc');
+      await gr._tickForTests();
+      expect(fake.destroyed).toHaveLength(1);
+      expect(fake.created.map((c) => c.offerId)).toEqual([2, 5]);
+      expect(m.phase).toBe('booting');
+    } finally {
+      slow.mockRestore();
+      gr._setPingForTests(null);
+    }
+  });
 });
 
 describe('home machines', () => {
