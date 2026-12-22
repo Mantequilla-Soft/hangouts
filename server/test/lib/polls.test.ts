@@ -221,6 +221,27 @@ describe('poll votes', () => {
     const rows = checker.callsTo('POST /points/internal/earn').flatMap((c) => c.body.rows);
     expect(rows).toEqual([expect.objectContaining({ id: `pollvote:${p.id}:fan`, user: 'fan', kind: 'pollvote', ref: 'room1' })]);
   });
+
+  it('in an unlisted stream nothing that reaches the public points ledger names the room', async () => {
+    const room = 'secret-abc1234';
+    const p = createPoll(room, 'badadib', { kind: 'poll', question: 'Q?', options: ['a', 'b'], durationSec: 60, visibility: 'unlisted' }, null);
+    expect(p.id).toMatch(/^unlisted-[0-9a-f]{16}-[0-9a-f]{8}$/);
+    vote(room, p.id, 'fan', 0);
+    await flushOutbox();
+    const [row] = checker.callsTo('POST /points/internal/earn').flatMap((c) => c.body.rows);
+    expect(row).toMatchObject({ id: `pollvote:${p.id}:fan`, kind: 'pollvote', ref: p.id.slice(0, -9) });
+    // The checker's pattern for a poll vote id (services/points/awards.js).
+    expect(row.id).toMatch(/^pollvote:([a-z0-9][a-z0-9._-]{0,127}):([a-z0-9.-]{3,16})$/);
+    await cancelPoll(room, p.id);
+
+    // A stake: the checker records a stand-in, the stake still counts in the room.
+    const q = createPoll(room, 'badadib', { kind: 'prediction', question: 'Win?', options: ['Yes', 'No'], durationSec: 120, visibility: 'unlisted' }, null);
+    await stake(room, q.id, 'fan', 1, 50);
+    const spend = checker.callsTo('POST /points/internal/spend')[0].body;
+    expect(spend).toMatchObject({ kind: 'stake', ref: q.id, room: p.id.slice(0, -9) });
+    expect(JSON.stringify([row, spend])).not.toContain(room);
+    expect(q.stakes.get('fan')).toEqual({ option: 1, amount: 50 });
+  });
 });
 
 describe('sweepPolls', () => {

@@ -383,10 +383,21 @@ describe('the box\'s transcode (one per stream)', () => {
   }, 10_000);
 
   describe('several qualities', () => {
-    /** setup() plus a relay-sender that notes its arguments and token, then runs `body`. */
-    function ladder(over: Record<string, string> = {}, ff = 'exit 1', body = 'while true; do sleep 0.1; done') {
-      const e = setup({ RELAY_LAYERS: '2', ...over }, ff);
-      writeFileSync(join(dir, 'relay', 'relay-sender'), `#!/bin/bash\necho "$RELAY_NODE_TOKEN $*" >> ${dir}/sender-args\ntrap 'echo TERM >> ${dir}/sender-term; exit 0' TERM\n${body}\n`, { mode: 0o755 });
+    /**
+     * setup() plus a relay-sender that notes its arguments and token, then runs `body`.
+     * The default ffmpeg fails at once, but only after this run's sender has noted
+     * its arguments (found by the RTP port it was given; the setup's test has no
+     * sender): transcode.sh starts the sender in the background and stops it when
+     * ffmpeg ends, and a sender stopped before its first line leaves nothing to check.
+     */
+    function ladder(over: Record<string, string> = {}, ff?: string, body = 'while true; do sleep 0.1; done') {
+      const failOnceSenderIsUp = [
+        `p=$(grep -o 'rtp://127.0.0.1:[0-9]*' <<<"$*" | head -1 | cut -d: -f3)`,
+        `if [ -n "$p" ] && [ -z "$TRANSCODE_PROBE" ]; then for i in $(seq 100); do grep -qs "127.0.0.1:$p" ${dir}/sender-args && break; sleep 0.02; done; fi`,
+        'exit 1',
+      ].join('\n');
+      const e = setup({ RELAY_LAYERS: '2', ...over }, ff ?? failOnceSenderIsUp);
+      writeFileSync(join(dir, 'relay', 'relay-sender'), `#!/bin/bash\ntrap 'echo TERM >> ${dir}/sender-term; exit 0' TERM\necho "$RELAY_NODE_TOKEN $*" >> ${dir}/sender-args\n${body}\n`, { mode: 0o755 });
       return e;
     }
     const senderRuns = () => readFileSync(join(dir, 'sender-args'), 'utf8').trim().split('\n');

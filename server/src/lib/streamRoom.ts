@@ -1,4 +1,5 @@
 import { roomService, generateRoomName } from './livekit.js';
+import { publicRoomRef } from './publicRoomRef.js';
 import { clearRoomBans } from './guestBans.js';
 import { parseBoostExtras, type BoostGoal } from './boostGoals.js';
 
@@ -30,6 +31,9 @@ export interface BoostConfig {
   enabled: boolean;
   minBoostUsd: number;
   creatorPayoutAccount?: string;
+  /** Unlisted rooms only: what a Hive boost's memo names instead of the room
+   *  (its name is its link, and the memo is on chain). lib/publicRoomRef.ts */
+  memoRoom?: string;
   /** Set in the create form's Boosts step; later changes go through PATCH /rooms/:name/boost. */
   goal?: BoostGoal;
 }
@@ -200,6 +204,9 @@ export function buildRoomMetadata(input: CreateStreamRoomInput): RoomMetadata {
 export async function createStreamRoom(input: CreateStreamRoomInput): Promise<{ name: string; metadata: RoomMetadata }> {
   const metadata = buildRoomMetadata(input);
   const roomName = generateRoomName(input.host, input.title);
+  if (metadata.visibility === 'unlisted') {
+    metadata.boost = { enabled: true, minBoostUsd: 0, ...metadata.boost, memoRoom: publicRoomRef(roomName, 'unlisted') };
+  }
   const room = await roomService.createRoom({
     name: roomName,
     maxParticipants: 500,

@@ -1,4 +1,5 @@
 import { liveStreamOf, sendAwards, utcDay, type AwardInput, type SampleRoom } from './points.js';
+import { publicRoomRef } from './publicRoomRef.js';
 
 /**
  * Awards that need a whole stream, from the points sampler's minute (lib/points.ts
@@ -83,7 +84,9 @@ export async function streamMinute(list: SampleRoom[], now = Date.now()): Promis
     for (const v of live.viewers) st.viewerMinutes.set(v, (st.viewerMinutes.get(v) ?? 0) + 1);
     if (!st.partyPaid && [...st.viewerMinutes.values()].filter((n) => n >= PARTY_MINUTES).length >= PARTY_VIEWERS) {
       st.partyPaid = true;
-      awards.push({ id: `party:${room.name}:${day}`, user: host, kind: 'party', ref: room.name });
+      // The id and ref show in the host's public points history.
+      const ref = publicRoomRef(room.name, live.visibility);
+      awards.push({ id: `party:${ref}:${day}`, user: host, kind: 'party', ref });
     }
   }
   for (const name of rooms.keys()) if (!seen.has(name)) rooms.delete(name);

@@ -83,6 +83,7 @@ export const liveShopRoutes: FastifyPluginAsync = async (fastify) => {
       const durationSec = (request.body as { durationSec?: number } | null)?.durationSec ?? 60;
       const poll = createPoll(name, String(meta.host), {
         kind: 'poll', question: String(o.data.question), options: o.data.options as string[], durationSec,
+        visibility: meta.visibility,
       }, streamOffset(meta));
       await resolveOrder(id, { item: 'suggestpoll', room: name }, { done: true, result: { poll: poll.id } });
       return reply.code(201).send({ poll: toView(poll) });

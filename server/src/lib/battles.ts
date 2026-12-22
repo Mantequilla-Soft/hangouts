@@ -307,7 +307,9 @@ function roomTitle(meta: RoomMetaRecord): string | undefined {
 
 /**
  * Find the opponent's live room: an exact room name, or the live standalone
- * stream of that Hive account (the newest, if they somehow have two).
+ * stream of that Hive account (the newest, if they somehow have two). An
+ * unlisted stream is found only by its exact name: by account it would hand
+ * the inviter the name, which is the link that lets people in.
  */
 async function resolveOpponent(target: string, lk: Lk): Promise<{ room: string; meta: RoomMetaRecord } | null> {
   const t = target.trim().replace(/^@/, '').toLowerCase();
@@ -317,7 +319,7 @@ async function resolveOpponent(target: string, lk: Lk): Promise<{ room: string; 
   if (direct) return { room: direct.name, meta: parseMeta(direct.metadata) };
   const mine = rooms
     .map((r) => ({ room: r.name, meta: parseMeta(r.metadata) }))
-    .filter((r) => r.meta.host === t && r.meta.mode === 'standalone' && r.meta.broadcasting)
+    .filter((r) => r.meta.host === t && r.meta.mode === 'standalone' && r.meta.broadcasting && r.meta.visibility !== 'unlisted')
     .sort((x, y) => String(y.meta.createdAt ?? '').localeCompare(String(x.meta.createdAt ?? '')));
   return mine[0] ?? null;
 }

@@ -160,10 +160,14 @@ the ban check.
 
 ## Rooms, roles and identities
 
-- Room name: `<host>-<7 random chars>`. Rooms close 300 s after the last person leaves.
+- Room name: `<host>-<7 random chars>` (from a secure random source). Rooms close
+  300 s after the last person leaves.
 - Visibility: `public` (listed, guests welcome), `hive-internal` (listed, Hive
   accounts only: `/listen` and the chat backlog refuse anonymous callers),
-  `unlisted` (not in `/rooms` or `/streams`, guests with the link welcome).
+  `unlisted` (guests with the link welcome). The name of an unlisted room is its
+  link, so nothing public gives it out: not `/rooms`, `/streams`, presence, raid
+  or battle lists, a battle invite by account name, the boost ledger, or the
+  points ledger (an unlisted room goes there as `unlisted-<16 hex>`).
 - Role is derived on the client: `host` if identity equals `meta.host`, `speaker`
   if the participant can publish, else `listener`.
 - LiveKit tokens last 6 h (12 h for silent OBS observers).
@@ -424,7 +428,7 @@ track, so whatever the host sees is what everyone gets.
 | Live captions | Off unless the server has `CAPTIONS_ENABLED=true`. You supply the speech-to-text as `captions={{ source, languages }}`, where `source(track, { lang, onText, onStatus })` returns `{ stop() }`. Text goes out on `captions`; cues come back in `onStreamVod` for subtitles. | `/captions/*` |
 | Polls and predictions | Host runs them from the Live tab; viewers vote in `StreamPollCard`. | `/rooms/:name/polls*` |
 | Raids | Host picks a live stream; viewers get a countdown and `onRaid(target)` moves them. | `/rooms/:name/raid*` |
-| Battles | Invite another live studio for 3, 5 or 10 minutes; boosts decide. Each studio links into the other room and draws both halves. Not for OBS streams or with a guest on air. | `/battles/*` |
+| Battles | Invite another live studio for 3, 5 or 10 minutes; boosts decide. Each studio links into the other room and draws both halves. Not for OBS streams or with a guest on air. An unlisted stream is invited by its room name only, not by its host's account. | `/battles/*` |
 | Boosts | Cards, goal bar, tiers (0, 1, 5, 20 HBD shown 15, 30, 60, 120 s), sound and TTS alerts, preset amounts, changeable mid-stream. | `PATCH /rooms/:name/boost` |
 | Restream, OBS output | Restream to YouTube, Twitch or any RTMP server such as Restream.io or Kick (Pro). "OBS output" makes a browser-source URL for `StandaloneObsOverlay`. | `/stream/*`, `/listen { silent }` |
 | DVR, clips, rewind | Pro: started automatically while live when the host allows clips. | `/dvr/*` |
@@ -725,7 +729,12 @@ answer 429 `{ error: 'daily_stream_limit', message, retryAt }`.
 
 A boost is a HIVE or HBD transfer to `BOOST_PLATFORM_ACCOUNT` with the memo
 `{"version":1,"room":"<room>","message":"<text>","sender":"<account>","nonce":"<6-128 chars>","displayName":"...","recipient":"<on-air guest>"}`.
-`SendBoostDialog` builds it and signs through Keychain or `aioha.transfer`.
+`SendBoostDialog` builds it and signs through Keychain or `aioha.transfer`. The memo
+is on chain for good, so for an unlisted room `room` is `meta.boost.memoRoom`
+(`unlisted-<16 hex>`, set when the room is made), not the room's name: that name
+is the room's link. The server finds the room it stands for, and its payout and
+refund memos (`boost payout:<room>:<tx>`, `boost refund:<room>:<tx>: ...`) name
+the stand-in too.
 
 The server polls Hive, then for each transfer: parses the memo, checks the room
 and its boost settings, prices HIVE in USD (CoinGecko, `BOOST_HIVE_USD_*`), pays the
@@ -738,11 +747,14 @@ are refunded to the sender. Boosts under `minBoostUsd` are paid but flagged
 ## Events and presence
 
 Scheduled events (`hangouts-events`) have a title, a time in the future, a cover,
-tags, visibility (`public` or `unlisted`) and attendees. `POST /events/:id/start`
+tags, visibility (`public` or `unlisted`) and attendees. An unlisted event is
+listed (`GET /events`) only for its host and for those who said they'd come (send
+the session token); anyone with its id can still open it. `POST /events/:id/start`
 opens a conference room for the event and returns a host token. Events whose room
 has gone away are shown as ended. Presence (`GET /presence/:username`,
 `POST /presence/bulk`) says whether an account is in a room right now and in which
-role.
+role. Unlisted rooms are left out: someone only in an unlisted room shows as
+`{ online: false }`, so presence never gives away a room meant for its link only.
 
 ## Server configuration
 

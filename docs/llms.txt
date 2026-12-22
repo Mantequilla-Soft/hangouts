@@ -169,10 +169,14 @@ the ban check.
 
 ## Rooms, roles and identities
 
-- Room name: `<host>-<7 random chars>`. Rooms close 300 s after the last person leaves.
+- Room name: `<host>-<7 random chars>` (from a secure random source). Rooms close
+  300 s after the last person leaves.
 - Visibility: `public` (listed, guests welcome), `hive-internal` (listed, Hive
   accounts only: `/listen` and the chat backlog refuse anonymous callers),
-  `unlisted` (not in `/rooms` or `/streams`, guests with the link welcome).
+  `unlisted` (guests with the link welcome). The name of an unlisted room is its
+  link, so nothing public gives it out: not `/rooms`, `/streams`, presence, raid
+  or battle lists, a battle invite by account name, the boost ledger, or the
+  points ledger (an unlisted room goes there as `unlisted-<16 hex>`).
 - Role is derived on the client: `host` if identity equals `meta.host`, `speaker`
   if the participant can publish, else `listener`.
 - LiveKit tokens last 6 h (12 h for silent OBS observers).
@@ -433,7 +437,7 @@ track, so whatever the host sees is what everyone gets.
 | Live captions | Off unless the server has `CAPTIONS_ENABLED=true`. You supply the speech-to-text as `captions={{ source, languages }}`, where `source(track, { lang, onText, onStatus })` returns `{ stop() }`. Text goes out on `captions`; cues come back in `onStreamVod` for subtitles. | `/captions/*` |
 | Polls and predictions | Host runs them from the Live tab; viewers vote in `StreamPollCard`. | `/rooms/:name/polls*` |
 | Raids | Host picks a live stream; viewers get a countdown and `onRaid(target)` moves them. | `/rooms/:name/raid*` |
-| Battles | Invite another live studio for 3, 5 or 10 minutes; boosts decide. Each studio links into the other room and draws both halves. Not for OBS streams or with a guest on air. | `/battles/*` |
+| Battles | Invite another live studio for 3, 5 or 10 minutes; boosts decide. Each studio links into the other room and draws both halves. Not for OBS streams or with a guest on air. An unlisted stream is invited by its room name only, not by its host's account. | `/battles/*` |
 | Boosts | Cards, goal bar, tiers (0, 1, 5, 20 HBD shown 15, 30, 60, 120 s), sound and TTS alerts, preset amounts, changeable mid-stream. | `PATCH /rooms/:name/boost` |
 | Restream, OBS output | Restream to YouTube, Twitch or any RTMP server such as Restream.io or Kick (Pro). "OBS output" makes a browser-source URL for `StandaloneObsOverlay`. | `/stream/*`, `/listen { silent }` |
 | DVR, clips, rewind | Pro: started automatically while live when the host allows clips. | `/dvr/*` |
@@ -734,7 +738,12 @@ answer 429 `{ error: 'daily_stream_limit', message, retryAt }`.
 
 A boost is a HIVE or HBD transfer to `BOOST_PLATFORM_ACCOUNT` with the memo
 `{"version":1,"room":"<room>","message":"<text>","sender":"<account>","nonce":"<6-128 chars>","displayName":"...","recipient":"<on-air guest>"}`.
-`SendBoostDialog` builds it and signs through Keychain or `aioha.transfer`.
+`SendBoostDialog` builds it and signs through Keychain or `aioha.transfer`. The memo
+is on chain for good, so for an unlisted room `room` is `meta.boost.memoRoom`
+(`unlisted-<16 hex>`, set when the room is made), not the room's name: that name
+is the room's link. The server finds the room it stands for, and its payout and
+refund memos (`boost payout:<room>:<tx>`, `boost refund:<room>:<tx>: ...`) name
+the stand-in too.
 
 The server polls Hive, then for each transfer: parses the memo, checks the room
 and its boost settings, prices HIVE in USD (CoinGecko, `BOOST_HIVE_USD_*`), pays the
@@ -747,11 +756,14 @@ are refunded to the sender. Boosts under `minBoostUsd` are paid but flagged
 ## Events and presence
 
 Scheduled events (`hangouts-events`) have a title, a time in the future, a cover,
-tags, visibility (`public` or `unlisted`) and attendees. `POST /events/:id/start`
+tags, visibility (`public` or `unlisted`) and attendees. An unlisted event is
+listed (`GET /events`) only for its host and for those who said they'd come (send
+the session token); anyone with its id can still open it. `POST /events/:id/start`
 opens a conference room for the event and returns a host token. Events whose room
 has gone away are shown as ended. Presence (`GET /presence/:username`,
 `POST /presence/bulk`) says whether an account is in a room right now and in which
-role.
+role. Unlisted rooms are left out: someone only in an unlisted room shows as
+`{ online: false }`, so presence never gives away a room meant for its link only.
 
 ## Server configuration
 
@@ -1162,7 +1174,7 @@ side gets in that window decide the winner. Each side keeps its own boosts. The 
 |---|---|---|---|
 | `GET /battles/candidates` | session, 60/min | | `{ streams: [{ room, host, title, thumbnail }], durations }` |
 | `GET /battles/:room` | none | | `{ battle }` |
-| `POST /battles/:room/invite` | session+ban, 10/min | `{ opponent*, durationSec* }` | 201 `{ battle }`. The invite waits 60 s. |
+| `POST /battles/:room/invite` | session+ban, 10/min | `{ opponent*, durationSec* }` | 201 `{ battle }`. The invite waits 60 s. `opponent`: a room name, or a host's account (their listed stream only). |
 | `POST /battles/:room/respond` | session+ban, 20/min | `{ accept* }` | `{ battle }` |
 | `POST /battles/:room/end` | session, 20/min | `{ reason?: 'ended'\|'dropped' }` | `{ battle }`. `dropped` only after the other host has been gone 30 s. |
 | `POST /battles/:room/settle` | session, 20/min | | `{ battle }`, decides the winner once the settle time has passed. |
@@ -1248,7 +1260,7 @@ guest) minus `BOOST_PLATFORM_FEE_PERCENT`, refunds what it cannot place, and sen
 | Route | Auth | Body | Answer |
 |---|---|---|---|
 | `GET /boosts/config` | none | | `{ enabled, platformAccount, feePercent }` |
-| `GET /boosts/ledger?room=` | none | | Ledger entries kept in memory: `{ id, txId, opIndex, room, sender, message, displayName?, amount, asset, usdAmount?, payoutRecipient?, feeAmount?, payoutAmount?, rejectReason?, ... }` |
+| `GET /boosts/ledger?room=*` | none | | One room's ledger entries kept in memory (400 without `room`): `{ id, txId, opIndex, room, sender, message, displayName?, amount, asset, usdAmount?, payoutRecipient?, feeAmount?, payoutAmount?, rejectReason?, ... }` |
 | `POST /boosts/ingest` | `x-admin-key: BOOST_INGEST_KEY` | `{ txId, opIndex, blockNum, timestamp, to, amount, memo }` | 202 `{ accepted: true }`. Manual reconciliation only; disabled (403) when the key is empty, 503 when boosts are off. |
 
 ## Templates, OBS (headless streams) and the streaming secret
@@ -1313,14 +1325,14 @@ answer every signed-in user; `eligible: false` means the relay is not for them.
 
 | Route | Auth | Body | Answer |
 |---|---|---|---|
-| `GET /events?status=&host=&limit=` | none | | Array of events. Ended events only when `status=ended`; `live` events whose room is gone flip to `ended`. |
+| `GET /events?status=&host=&limit=` | none (session optional) | | Array of events. Ended events only when `status=ended`; `live` events whose room is gone flip to `ended`. Unlisted events only for their host and attendees (with a session token). |
 | `GET /events/:id` | none | | One event. |
 | `POST /events` | session | `{ title*, scheduledAt* (future ISO), description, coverImage, tags, visibility: 'public'\|'unlisted' }` | 201 event |
 | `PATCH /events/:id` | session, event host | same fields | event (scheduled events only) |
 | `DELETE /events/:id` | session, event host | | 204 (cancels, or ends a live one) |
 | `POST /events/:id/attend` / `DELETE /events/:id/attend` | session | | `{ attendees, attendeeCount }` |
 | `POST /events/:id/start` | session, event host | | `{ event, room, token, isPremium }`: creates a conference room with `meta.eventId` and returns a host token. |
-| `GET /presence/:username` | none | | `{ online: false }` or `{ online: true, roomName, roomTitle, role: 'host'\|'speaker'\|'listener' }` |
+| `GET /presence/:username` | none | | `{ online: false }` or `{ online: true, roomName, roomTitle, role: 'host'\|'speaker'\|'listener' }`; unlisted rooms are left out (`{ online: false }`) |
 | `POST /presence/bulk` | none, 20/min | `{ usernames* }` (1 to 50) | `{ [username]: presence }` |
 
 An event is `{ id, title, description, hostUsername, scheduledAt, coverImage, tags, attendees, attendeeCount, status: 'scheduled'|'live'|'ended'|'cancelled', roomName, visibility, createdAt, updatedAt }`.
@@ -1361,7 +1373,7 @@ inside the handlers and are described above.
 | GET | `/battles/candidates` | requireAuth | 60 / 1 minute |  |  |
 | GET | `/boosts/config` | none | none |  |  |
 | POST | `/boosts/ingest` | none | none |  | txId*: string, opIndex*: number, blockNum*: number, timestamp*: number, to*: string, amount*: string, memo*: string |
-| GET | `/boosts/ledger` | none | none | room: string |  |
+| GET | `/boosts/ledger` | none | none | room*: string |  |
 | GET | `/captions/status` | none | none |  |  |
 | GET | `/channels/:owner/membership` | none | 60 / 1 minute |  |  |
 | GET | `/channels/:owner/requests` | none | none |  |  |

@@ -1,5 +1,7 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { requireAuth } from '../middleware/requireAuth.js';
+import { verifySessionToken } from '../lib/session.js';
+import { publicRoomRef } from '../lib/publicRoomRef.js';
 import { roomService, generateRoomName, createLivekitToken } from '../lib/livekit.js';
 import { getUserStatus } from '../lib/users.js';
 import { awardScheduledStart } from '../lib/points.js';
@@ -16,6 +18,9 @@ import {
 const EVENT_VISIBILITIES = ['public', 'unlisted'] as const;
 
 // Build a map of Hive username → presence data by querying all active LiveKit rooms.
+// Unlisted rooms are left out: their name is the link that lets people in, and
+// they are never announced (not in the lobby, discover feeds or battle lists),
+// so presence must not say who is in one either.
 async function buildPresenceMap(): Promise<Map<string, { roomName: string; roomTitle: string; role: 'host' | 'speaker' | 'listener' }>> {
   const presence = new Map<string, { roomName: string; roomTitle: string; role: 'host' | 'speaker' | 'listener' }>();
 
@@ -27,8 +32,9 @@ async function buildPresenceMap(): Promise<Map<string, { roomName: string; roomT
   }
 
   await Promise.all(rooms.map(async (room) => {
-    let meta: { host?: string; title?: string } = {};
+    let meta: { host?: string; title?: string; visibility?: string } = {};
     try { meta = JSON.parse(room.metadata || '{}'); } catch { /* ignore */ }
+    if (meta.visibility === 'unlisted') return;
 
     let participants;
     try {
@@ -107,7 +113,14 @@ export const eventRoutes: FastifyPluginAsync = async (fastify) => {
       host?: string;
       limit?: number;
     };
-    const events = await listEvents({ status, host, limit });
+    // Public, but a signed-in caller also gets their own unlisted events and
+    // the ones they said they'd come to (lib/events.ts listEvents).
+    let viewer: string | null = null;
+    const auth = request.headers.authorization;
+    if (auth?.startsWith('Bearer ')) {
+      try { viewer = (await verifySessionToken(auth.slice(7))).sub; } catch { /* listed ones only */ }
+    }
+    const events = await listEvents({ status, host, limit, ...(viewer ? { viewer } : {}) });
     const reconciled = await reconcileLiveEvents(events);
     // Drop stragglers that just got reconciled to `ended` unless the
     // caller explicitly asked for ended events.
@@ -341,6 +354,8 @@ export const eventRoutes: FastifyPluginAsync = async (fastify) => {
       visibility: existing.visibility,
       allowGuests: true,
       eventId: id,
+      // What a Hive boost's memo names instead of an unlisted room (on chain).
+      ...(existing.visibility === 'unlisted' ? { boost: { memoRoom: publicRoomRef(roomName, 'unlisted') } } : {}),
     };
 
     const room = await roomService.createRoom({

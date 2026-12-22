@@ -31,6 +31,7 @@ import { recordBoostTally } from './boostGoals.js';
 import { POINTS_BOOST_MAX, POINTS_BOOST_MIN, POINTS_PER_HBD, earnForBoost } from './points.js';
 import { LiveEffectError, liveSpend, registerLiveEffect } from './liveSpend.js';
 import { noteBoost } from './streamHighlights.js';
+import { publicRoomRef, roomForStandIn } from './publicRoomRef.js';
 import { recordBattleBoost } from './battles.js';
 
 interface BoostTransferInput {
@@ -171,8 +172,15 @@ export async function processBoostTransfer(input: BoostTransferInput, log: (msg:
     return;
   }
 
-  const memo = parseBoostMemo(input.memo);
+  const parsed = parseBoostMemo(input.memo);
   const amount = parseTransferAmount(input.amount);
+  // What the sender's memo named: an unlisted room's stand-in (its name is
+  // its link, and the memo is on chain) or a room name. From here on, the
+  // real room; the payout and refund memos (on chain too) name `written` or
+  // the room's own stand-in, never an unlisted room's name.
+  const written = parsed?.room ?? '';
+  const standsFor = parsed ? await roomForStandIn(written, lk).catch(() => null) : null;
+  const memo = parsed && standsFor ? { ...parsed, room: standsFor } : parsed;
   if (!memo || !amount) {
     const id = boostLedgerId(input.txId, input.opIndex);
     upsertBoostLedgerReceived({
@@ -201,12 +209,13 @@ export async function processBoostTransfer(input: BoostTransferInput, log: (msg:
   try {
     meta = await readRoomMetadata(memo.room, lk);
   } catch (err) {
-    await refundBoost(id, 'room_not_found', input, amount, memo.room, log, err);
+    await refundBoost(id, 'room_not_found', input, amount, written, log, err);
     return;
   }
+  const onChainRoom = publicRoomRef(memo.room, meta.visibility);
 
   if (!boostEnabled(meta)) {
-    await refundBoost(id, 'boosts_disabled', input, amount, memo.room, log);
+    await refundBoost(id, 'boosts_disabled', input, amount, onChainRoom, log);
     return;
   }
 
@@ -215,7 +224,7 @@ export async function processBoostTransfer(input: BoostTransferInput, log: (msg:
 
   const hostAccount = payoutAccount(meta);
   if (!hostAccount) {
-    await refundBoost(id, 'internal_error', input, amount, memo.room, log, 'missing payout recipient');
+    await refundBoost(id, 'internal_error', input, amount, onChainRoom, log, 'missing payout recipient');
     return;
   }
 
@@ -272,8 +281,9 @@ export async function processBoostTransfer(input: BoostTransferInput, log: (msg:
     recordBoost(event.room, event.recipient, event.sender, event.usdAmount, event.message);
     // Highlight moments (H13): a boost spike suggests a clip.
     noteBoost(event.room, event.usdAmount);
-    // Channel points for the account that actually sent the money.
-    earnForBoost(input.from?.trim().toLowerCase() || memo.sender, usdAmount, memo.room);
+    // Channel points for the account that actually sent the money (the
+    // points ledger is public: an unlisted room goes there as a stand-in).
+    earnForBoost(input.from?.trim().toLowerCase() || memo.sender, usdAmount, onChainRoom);
   } catch (err) {
     await handleRejected(id, 'internal_error', log, err);
     return;
@@ -313,7 +323,7 @@ export async function processBoostTransfer(input: BoostTransferInput, log: (msg:
       to: recipient,
       amount: payoutAmount,
       asset: amount.asset,
-      memo: `boost payout:${memo.room}:${input.txId}`,
+      memo: `boost payout:${onChainRoom}:${input.txId}`,
     });
     markBoostPayoutSent(id);
   } catch (err) {
@@ -373,11 +383,14 @@ export async function processPointsBoost(input: {
   // balance before the token); the boost goes out once that is paid, now or
   // when Magi confirms it (lib/liveSpend.ts). Nothing reached the stream: the
   // points come back. The checker counts them for the recipient's supporters.
+  // It only records the room (its ledger is public: an unlisted room goes as a
+  // stand-in); the effect below keeps the real one.
   const displayName = input.displayName?.slice(0, 64);
   boostLk = lk;
+  const ledgerRoom = publicRoomRef(input.room, meta.visibility);
   const res = await liveSpend<BoostEvent>(
     {
-      user: sender, amount, kind: 'boost', ref: input.room, room: input.room,
+      user: sender, amount, kind: 'boost', ref: ledgerRoom, room: ledgerRoom,
       purpose: { message, recipient, minUsd, ...(displayName ? { displayName } : {}) },
       ...(input.burnTx ? { burnTx: input.burnTx } : {}),
     },

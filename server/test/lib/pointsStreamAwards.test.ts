@@ -17,9 +17,12 @@ afterEach(() => { checker.uninstall(); });
 const day = Date.UTC(2026, 10, 26, 12);
 const MIN = 60_000;
 
-function room(opts: { name?: string; host?: string; guest?: string; viewers?: string[]; guestHere?: boolean }): SampleRoom {
+function room(opts: { name?: string; host?: string; guest?: string; viewers?: string[]; guestHere?: boolean; visibility?: string }): SampleRoom {
   const host = opts.host ?? 'alice';
-  const meta = { mode: 'standalone', host, liveAt: new Date(day - 3600_000).toISOString(), ...(opts.guest ? { collabGuest: opts.guest } : {}) };
+  const meta = {
+    mode: 'standalone', host, liveAt: new Date(day - 3600_000).toISOString(),
+    ...(opts.guest ? { collabGuest: opts.guest } : {}), ...(opts.visibility ? { visibility: opts.visibility } : {}),
+  };
   return {
     name: opts.name ?? `${host}-abc1234`,
     metadata: JSON.stringify(meta),
@@ -71,6 +74,22 @@ describe('watch party', () => {
     await minutes(3, () => [room({ viewers: five })], day + 29 * MIN);
     expect(paid('party')).toEqual(['alice:alice-abc1234']);
     expect(rows('party')[0].id).toBe('party:alice-abc1234:2026-11-26');
+  });
+
+  it('an unlisted stream is not named: the id and ref (public in the points history) carry a stand-in', async () => {
+    await minutes(31, () => [room({ viewers: five, visibility: 'unlisted' })]);
+    const [row] = rows('party');
+    expect(row.ref).toMatch(/^unlisted-[0-9a-f]{16}$/);
+    expect(row.id).toBe(`party:${row.ref}:2026-11-26`);
+    expect(JSON.stringify(rows('party'))).not.toContain('alice-abc1234');
+    // The checker's pattern for a party id (services/points/awards.js) still matches.
+    expect(row.id).toMatch(/^party:([a-z0-9][a-z0-9._-]{0,127}):(\d{4}-\d{2}-\d{2})$/);
+    // The same room gives the same stand-in (once per room and day), another room another.
+    resetStreamAwards();
+    await minutes(31, () => [room({ viewers: five, visibility: 'unlisted' }), room({ name: 'alice-zzz9999', viewers: five, visibility: 'unlisted' })], day + 3600_000);
+    const refs = [...new Set(rows('party').map((r) => r.ref))];
+    expect(refs).toHaveLength(2);
+    expect(refs[0]).toBe(row.ref);
   });
 
   it('guests and 4 viewers are not a party', async () => {

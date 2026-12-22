@@ -5,6 +5,7 @@ import { sendAwards } from './points.js';
 import { reportLivePolls, settlePrediction } from './pointsClient.js';
 import { LiveEffectError, liveSpend, registerLiveEffect } from './liveSpend.js';
 import { isMember } from './memberships.js';
+import { publicRoomRef } from './publicRoomRef.js';
 
 /**
  * Polls and predictions in a live stream.
@@ -45,6 +46,9 @@ const MAX_PER_ROOM = 60;
 export interface Poll {
   id: string;
   room: string;
+  /** What records anyone can read call the room: its name, or for an unlisted
+   *  room a stand-in (lib/publicRoomRef.ts). The id starts with it. */
+  publicRoom?: string;
   /** The channel: the host's account. Points are per channel. */
   host: string;
   kind: PollKind;
@@ -252,6 +256,9 @@ export interface CreatePollInput {
   durationSec: number;
   /** Members of the channel only (the route checks the channel offers that perk). */
   membersOnly?: boolean;
+  /** The room's visibility: an unlisted room is not named in the poll's id,
+   *  which reaches the public points ledger (votes, stakes, payouts). */
+  visibility?: unknown;
 }
 
 export function createPoll(room: string, host: string, input: CreatePollInput, offset: number | null): Poll {
@@ -269,9 +276,10 @@ export function createPoll(room: string, host: string, input: CreatePollInput, o
   if (!Number.isFinite(sec) || sec < POLL_MIN_SEC || sec > max) throw new PollError(400, `The timer runs from ${POLL_MIN_SEC} to ${max} seconds.`);
 
   const now = Date.now();
+  const publicRoom = publicRoomRef(room, input.visibility);
   const p: Poll = {
-    id: `${room}-${randomBytes(4).toString('hex')}`,
-    room, host, kind, question, options,
+    id: `${publicRoom}-${randomBytes(4).toString('hex')}`,
+    room, publicRoom, host, kind, question, options,
     createdAt: now,
     endsAt: now + sec * 1000,
     status: 'open',
@@ -315,7 +323,7 @@ export function vote(room: string, id: string, user: string, option: number): Po
   onChange(p);
   // 5 points for voting in someone else's poll (at most 5 a day).
   if (user.toLowerCase() !== p.host.toLowerCase()) {
-    void sendAwards([{ id: `pollvote:${p.id}:${user.toLowerCase()}`, user, kind: 'pollvote', ref: p.room }]).catch(() => undefined);
+    void sendAwards([{ id: `pollvote:${p.id}:${user.toLowerCase()}`, user, kind: 'pollvote', ref: p.publicRoom ?? p.room }]).catch(() => undefined);
   }
   return p;
 }
@@ -334,10 +342,11 @@ export async function stake(
   await assertMayTakePart(room, id, user);
   // Spent on the checker first; the stake counts once that is paid (now, or
   // once Magi confirms the burn). An effect that cannot happen any more (the
-  // window closed meanwhile) gives the points back.
+  // window closed meanwhile) gives the points back. The checker only records
+  // the room (a stand-in for an unlisted one); the effect keeps the real one.
   const res = await liveSpend(
     {
-      user, amount: amt, kind: 'stake', ref: id, room, purpose: { poll: id, option },
+      user, amount: amt, kind: 'stake', ref: id, room: p.publicRoom ?? room, purpose: { poll: id, option },
       ...(opts.burnTx ? { burnTx: opts.burnTx } : {}),
     },
     'stake',
