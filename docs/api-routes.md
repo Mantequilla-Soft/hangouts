@@ -459,7 +459,7 @@ answer every signed-in user; `eligible: false` means the relay is not for them.
 | `DELETE /events/:id` | session, event host | | 204 (cancels, or ends a live one) |
 | `POST /events/:id/attend` / `DELETE /events/:id/attend` | session | | `{ attendees, attendeeCount }` |
 | `POST /events/:id/start` | session, event host | | `{ event, room, token, isPremium }`: creates a conference room with `meta.eventId` and returns a host token. |
-| `GET /presence/:username` | none | | `{ online: false }` or `{ online: true, roomName, roomTitle, role: 'host'\|'speaker'\|'listener' }` |
+| `GET /presence/:username` | none | | `{ online: false }` or `{ online: true, roomName, roomTitle, role: 'host'\|'speaker'\|'listener' }`; unlisted rooms are left out (`{ online: false }`) |
 | `POST /presence/bulk` | none, 20/min | `{ usernames* }` (1 to 50) | `{ [username]: presence }` |
 
 An event is `{ id, title, description, hostUsername, scheduledAt, coverImage, tags, attendees, attendeeCount, status: 'scheduled'|'live'|'ended'|'cancelled', roomName, visibility, createdAt, updatedAt }`.

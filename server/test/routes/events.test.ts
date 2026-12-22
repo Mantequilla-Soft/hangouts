@@ -493,6 +493,42 @@ describe('GET /presence/:username', () => {
     expect(res.statusCode).toBe(200);
     expect(res.json().online).toBe(false);
   });
+
+  it('never names an unlisted room: whoever is in one shows as not in a room', async () => {
+    const { roomService } = await import('../../src/lib/livekit.js');
+    vi.mocked(roomService.listRooms).mockResolvedValue([{
+      name: 'alice-secret-room',
+      metadata: JSON.stringify({ host: 'alice', title: 'Private', visibility: 'unlisted' }),
+      numParticipants: 2,
+    }] as any);
+    vi.mocked(roomService.listParticipants).mockResolvedValue([
+      { identity: 'alice', permission: { canPublish: true } },
+      { identity: 'bob', permission: { canPublish: false } },
+    ] as any);
+
+    for (const user of ['alice', 'bob']) {
+      const res = await app.inject({ method: 'GET', url: `/presence/${user}` });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual({ online: false });
+      expect(res.body).not.toContain('alice-secret-room');
+    }
+    expect(roomService.listParticipants).not.toHaveBeenCalledWith('alice-secret-room');
+  });
+
+  it('someone in a listed and an unlisted room is shown in the listed one', async () => {
+    const { roomService } = await import('../../src/lib/livekit.js');
+    vi.mocked(roomService.listRooms).mockResolvedValue([
+      { name: 'open-room', metadata: JSON.stringify({ host: 'dave', title: 'Open', visibility: 'hive-internal' }), numParticipants: 2 },
+      { name: 'secret-room', metadata: JSON.stringify({ host: 'carol', visibility: 'unlisted' }), numParticipants: 2 },
+    ] as any);
+    vi.mocked(roomService.listParticipants).mockImplementation(async (room: string) => (room === 'secret-room'
+      ? [{ identity: 'carol', permission: { canPublish: true } }, { identity: 'erin', permission: { canPublish: true } }]
+      : [{ identity: 'dave', permission: { canPublish: true } }, { identity: 'erin', permission: { canPublish: false } }]) as any);
+
+    const res = await app.inject({ method: 'GET', url: '/presence/erin' });
+
+    expect(res.json()).toEqual({ online: true, roomName: 'open-room', roomTitle: 'Open', role: 'listener' });
+  });
 });
 
 // ─── POST /presence/bulk ─────────────────────────────────────────────────────
@@ -520,6 +556,30 @@ describe('POST /presence/bulk', () => {
     expect(res.json().alice.online).toBe(true);
     expect(res.json().alice.role).toBe('host');
     expect(res.json().bob.online).toBe(false);
+  });
+
+  it('leaves unlisted rooms out of the bulk answer too', async () => {
+    const { roomService } = await import('../../src/lib/livekit.js');
+    vi.mocked(roomService.listRooms).mockResolvedValue([
+      { name: 'alice-room', metadata: JSON.stringify({ host: 'alice', title: 'Alice Hangout' }), numParticipants: 1 },
+      { name: 'bob-secret', metadata: JSON.stringify({ host: 'bob', title: 'Hidden', visibility: 'unlisted' }), numParticipants: 1 },
+    ] as any);
+    vi.mocked(roomService.listParticipants).mockImplementation(async (room: string) => (room === 'alice-room'
+      ? [{ identity: 'alice', permission: { canPublish: true } }]
+      : [{ identity: 'bob', permission: { canPublish: true } }]) as any);
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/presence/bulk',
+      payload: { usernames: ['alice', 'bob'] },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({
+      alice: { online: true, roomName: 'alice-room', roomTitle: 'Alice Hangout', role: 'host' },
+      bob: { online: false },
+    });
+    expect(res.body).not.toContain('bob-secret');
   });
 
   it('returns 400 when usernames array is empty', async () => {

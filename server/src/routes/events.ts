@@ -16,6 +16,9 @@ import {
 const EVENT_VISIBILITIES = ['public', 'unlisted'] as const;
 
 // Build a map of Hive username → presence data by querying all active LiveKit rooms.
+// Unlisted rooms are left out: their name is the link that lets people in, and
+// they are never announced (not in the lobby, discover feeds or battle lists),
+// so presence must not say who is in one either.
 async function buildPresenceMap(): Promise<Map<string, { roomName: string; roomTitle: string; role: 'host' | 'speaker' | 'listener' }>> {
   const presence = new Map<string, { roomName: string; roomTitle: string; role: 'host' | 'speaker' | 'listener' }>();
 
@@ -27,8 +30,9 @@ async function buildPresenceMap(): Promise<Map<string, { roomName: string; roomT
   }
 
   await Promise.all(rooms.map(async (room) => {
-    let meta: { host?: string; title?: string } = {};
+    let meta: { host?: string; title?: string; visibility?: string } = {};
     try { meta = JSON.parse(room.metadata || '{}'); } catch { /* ignore */ }
+    if (meta.visibility === 'unlisted') return;
 
     let participants;
     try {

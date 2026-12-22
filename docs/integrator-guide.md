@@ -742,7 +742,8 @@ tags, visibility (`public` or `unlisted`) and attendees. `POST /events/:id/start
 opens a conference room for the event and returns a host token. Events whose room
 has gone away are shown as ended. Presence (`GET /presence/:username`,
 `POST /presence/bulk`) says whether an account is in a room right now and in which
-role.
+role. Unlisted rooms are left out: someone only in an unlisted room shows as
+`{ online: false }`, so presence never gives away a room meant for its link only.
 
 ## Server configuration
 
