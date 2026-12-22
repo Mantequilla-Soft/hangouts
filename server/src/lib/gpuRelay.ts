@@ -952,8 +952,10 @@ async function checkNode(n: RelayNode, now: number): Promise<void> {
         }
         n.unreachableSince = null;
         n.rttMs = rtt;
-        if (config.GPU_RELAY_MAX_RTT_MS > 0 && rtt > config.GPU_RELAY_MAX_RTT_MS) {
-          log.info('box too far away', { node: n.id, location: n.location, rttMs: rtt });
+        // The box's own region's limit (GPU_RELAY_MAX_RTT_MS only for the one pool without regions).
+        const maxRtt = maxRttFor(n.region);
+        if (maxRtt > 0 && rtt > maxRtt) {
+          log.info('box too far away', { node: n.id, location: n.location, rttMs: rtt, maxRttMs: maxRtt });
           return retryNode(n, 'too_far');
         }
         setPhase(n, 'ready', null);
