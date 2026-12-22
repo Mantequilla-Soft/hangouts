@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, execSync, type ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, statSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -203,5 +204,306 @@ describe('vast\'s onstart', () => {
     expect(deletes()).toHaveLength(1);
     expect(deletes()[0]).toMatchObject({ url: '/vast/instances/4242/', auth: 'Bearer file-key-3' });
     expect(readFileSync(join(dir, 'root', 'relay-boot.log'), 'utf8')).toContain('destroys itself');
+  }, 10_000);
+});
+
+const OS_NAME = execSync('. /etc/os-release 2>/dev/null; echo "${VERSION_CODENAME:-os}"', { shell: '/bin/bash' }).toString().trim();
+
+describe('vast\'s onstart on a home machine', () => {
+  function onstartWithFakes(): string {
+    const script = ONSTART.replaceAll('/root/', `${dir}/root/`).replaceAll('/opt/relay', `${dir}/opt/relay`);
+    mkdirSync(join(dir, 'root'));
+    mkdirSync(join(dir, 'bin'));
+    writeFileSync(join(dir, 'bin', 'apt-get'), `#!/bin/sh\necho "apt-get $*" >> ${dir}/calls\nexit 0\n`, { mode: 0o755 });
+    writeFileSync(join(dir, 'bin', 'dpkg'), `#!/bin/sh\necho "dpkg $*" >> ${dir}/calls\nexit 0\n`, { mode: 0o755 });
+    served['watchdog.sh'] = 'exit 0\n';
+    served['bootstrap.sh'] = 'exit 0\n';
+    const file = join(dir, 'onstart.sh');
+    writeFileSync(file, script);
+    return file;
+  }
+
+  it('installs the packages an earlier box left on the volume, without apt', async () => {
+    const file = onstartWithFakes();
+    const debs = join(dir, 'cache', `apt-${OS_NAME}`);
+    mkdirSync(debs, { recursive: true });
+    writeFileSync(join(debs, 'curl_1.0_amd64.deb'), 'deb');
+    const k = run(file, { ...env({ RELAY_CACHE_DIR: join(dir, 'cache') }), PATH: `${dir}/bin:${process.env.PATH}` });
+    await new Promise((resolve) => k.on('exit', resolve));
+    const calls = readFileSync(join(dir, 'calls'), 'utf8');
+    expect(calls).toContain(`dpkg -i ${debs}/curl_1.0_amd64.deb`);
+    expect(calls).not.toContain('apt-get');
+    expect(readFileSync(join(dir, 'root', 'relay-boot.log'), 'utf8')).toContain('packages from the volume');
+  }, 10_000);
+
+  it('an empty volume: apt downloads into it for the next box', async () => {
+    const file = onstartWithFakes();
+    const k = run(file, { ...env({ RELAY_CACHE_DIR: join(dir, 'cache') }), PATH: `${dir}/bin:${process.env.PATH}` });
+    await new Promise((resolve) => k.on('exit', resolve));
+    const calls = readFileSync(join(dir, 'calls'), 'utf8');
+    expect(calls).toContain(`-o Dir::Cache::Archives=${dir}/cache/apt-${OS_NAME} curl ca-certificates xz-utils`);
+    expect(calls).toContain(`-o Dir::Cache::Archives=${dir}/cache/apt-build-${OS_NAME} gcc libc6-dev`);
+    expect(existsSync(join(dir, 'cache', `apt-${OS_NAME}`, 'partial'))).toBe(true);
+  }, 10_000);
+});
+
+describe('the box\'s setup on a home machine', () => {
+  const BOOTSTRAP = fileURLToPath(new URL('../../gpu-relay-node/bootstrap.sh', import.meta.url));
+
+  afterEach(() => {
+    // MediaMTX's restart loop runs in its own session.
+    try { execSync(`pkill -f '${dir}/opt/mediamtx' || true`); } catch { /* none */ }
+  });
+
+  it('takes MediaMTX, ffmpeg and the NVENC fix from the volume: no downloads, no compiler, and says so', async () => {
+    const src = readFileSync(BOOTSTRAP, 'utf8');
+    const mtx = /^MTX_SHA256=(\w+)/m.exec(src)![1];
+    const ff = /^FFMPEG_SHA256=(\w+)/m.exec(src)![1];
+    served['nvenc_onegpu.c'] = '/* shim */\n';
+    served['transcode.sh'] = '#!/bin/bash\n';
+    served.ready = '{"ok":true}';
+    const shim = createHash('sha256').update(served['nvenc_onegpu.c']).digest('hex').slice(0, 16);
+    const cache = join(dir, 'cache');
+    mkdirSync(cache);
+    mkdirSync(join(dir, 'bin'));
+    mkdirSync(join(dir, 'usrbin'));
+    writeFileSync(join(cache, `mediamtx-${mtx}`), '#!/bin/sh\nexit 0\n');
+    writeFileSync(join(cache, `ffmpeg-${ff}`), `#!/bin/sh\necho "ffmpeg $*" >> ${dir}/calls\nexit 0\n`);
+    writeFileSync(join(cache, `nvencfix-${OS_NAME}-${shim}.so`), 'not really a library');
+    for (const tool of ['gcc', 'apt-get', 'dpkg', 'nvidia-smi']) {
+      writeFileSync(join(dir, 'bin', tool), `#!/bin/sh\necho "${tool} $*" >> ${dir}/calls\nexit 0\n`, { mode: 0o755 });
+    }
+    const port = new URL(base).port;
+    const k = run(BOOTSTRAP, {
+      ...env({
+        RELAY_CACHE_DIR: cache, RELAY_DIR: join(dir, 'opt'), RELAY_BIN_DIR: join(dir, 'usrbin'),
+        RELAY_PUB_USER: 'obsabc', RELAY_PUB_PASS: 'pw', RELAY_VIDEO_KBPS: '6000',
+        PUBLIC_IPADDR: '198.51.100.7', VAST_TCP_PORT_70001: port, VAST_UDP_PORT_70000: '70000',
+      }),
+      PATH: `${dir}/usrbin:${dir}/bin:${process.env.PATH}`,
+    });
+    await new Promise((resolve) => k.on('exit', resolve));
+    const ready = seen.find((s) => s.url === '/gpu-relay/node/ready');
+    expect(ready).toBeDefined();
+    // No sender files served: one quality. Twelve test encodes ran at once.
+    expect(JSON.parse(ready!.body)).toMatchObject({ node: 'node123abc', encoder: 'nvenc', cache: 'hit', zerocopy: 1, sessions: 12, layers: 1 });
+    const calls = readFileSync(join(dir, 'calls'), 'utf8');
+    expect(calls).not.toMatch(/^(gcc|apt-get|dpkg) /m);
+    // The all-GPU test ran: CUDA frames, scale_cuda, NVENC.
+    expect(calls).toMatch(/-hwaccel_output_format cuda .*scale_cuda/);
+    expect(readFileSync(join(dir, 'opt', 'env'), 'utf8')).toContain('RELAY_ZEROCOPY=1');
+    expect(readFileSync(join(dir, 'opt', 'env'), 'utf8')).toContain('RELAY_LAYERS=1');
+    expect(seen.some((s) => s.url.includes('github'))).toBe(false);
+  }, 20_000);
+
+  it('two qualities: the sender from the volume (no Go download), the real transcode passes its test, and says so', async () => {
+    const src = readFileSync(BOOTSTRAP, 'utf8');
+    const mtx = /^MTX_SHA256=(\w+)/m.exec(src)![1];
+    const ff = /^FFMPEG_SHA256=(\w+)/m.exec(src)![1];
+    const go = /^GO_SHA256=(\w+)/m.exec(src)![1];
+    served['nvenc_onegpu.c'] = '/* shim */\n';
+    // The probe runs transcode.sh: this stand-in notes how it was called.
+    served['transcode.sh'] = `#!/bin/bash\necho "probe MTX_PATH=$MTX_PATH RELAY_LAYERS=$RELAY_LAYERS TRANSCODE_PROBE=$TRANSCODE_PROBE" >> ${dir}/calls\n`;
+    served['sender-main.go'] = 'package main\n';
+    served['sender-go.mod'] = 'module relay-sender\n';
+    served['sender-go.sum'] = '';
+    served.ready = '{"ok":true}';
+    const shim = createHash('sha256').update(served['nvenc_onegpu.c']).digest('hex').slice(0, 16);
+    const senderKey = `relaysender-${createHash('sha256').update(served['sender-main.go'] + served['sender-go.mod'] + served['sender-go.sum']).digest('hex').slice(0, 16)}-${go.slice(0, 8)}`;
+    const cache = join(dir, 'cache');
+    for (const d of [cache, join(dir, 'bin'), join(dir, 'usrbin')]) mkdirSync(d);
+    writeFileSync(join(cache, `mediamtx-${mtx}`), '#!/bin/sh\nexit 0\n');
+    // An ffmpeg that writes the file it is asked for (the test clip).
+    writeFileSync(join(cache, `ffmpeg-${ff}`), `#!/bin/bash\necho "ffmpeg $*" >> ${dir}/calls\nlast="\${@: -1}"\ncase "$last" in *.mp4) echo clip > "$last";; esac\nexit 0\n`);
+    writeFileSync(join(cache, `nvencfix-${OS_NAME}-${shim}.so`), 'not really a library');
+    writeFileSync(join(cache, senderKey), '#!/bin/sh\nexit 0\n');
+    for (const tool of ['gcc', 'apt-get', 'dpkg', 'nvidia-smi', 'tar']) {
+      writeFileSync(join(dir, 'bin', tool), `#!/bin/sh\necho "${tool} $*" >> ${dir}/calls\nexit 0\n`, { mode: 0o755 });
+    }
+    const port = new URL(base).port;
+    const k = run(BOOTSTRAP, {
+      ...env({
+        RELAY_CACHE_DIR: cache, RELAY_DIR: join(dir, 'opt'), RELAY_BIN_DIR: join(dir, 'usrbin'),
+        RELAY_PUB_USER: 'obsabc', RELAY_PUB_PASS: 'pw', RELAY_VIDEO_KBPS: '6000',
+        PUBLIC_IPADDR: '198.51.100.7', VAST_TCP_PORT_70001: port, VAST_UDP_PORT_70000: '70000',
+      }),
+      PATH: `${dir}/usrbin:${dir}/bin:${process.env.PATH}`,
+    });
+    await new Promise((resolve) => k.on('exit', resolve));
+    const ready = seen.find((s) => s.url === '/gpu-relay/node/ready');
+    expect(JSON.parse(ready!.body)).toMatchObject({ encoder: 'nvenc', sessions: 12, layers: 2 });
+    const calls = readFileSync(join(dir, 'calls'), 'utf8');
+    expect(calls).toContain(`probe MTX_PATH=s-probe RELAY_LAYERS=2 TRANSCODE_PROBE=${dir}/opt/zc-test.mp4`);
+    expect(calls).not.toMatch(/^tar /m); // no Go unpacked
+    expect(readFileSync(join(dir, 'opt', 'sender.how'), 'utf8').trim()).toBe('cached');
+    expect(statSync(join(dir, 'opt', 'relay-sender')).mode & 0o111).not.toBe(0);
+    expect(readFileSync(join(dir, 'opt', 'env'), 'utf8')).toMatch(/^RELAY_LAYERS=2$/m);
+    // The test clip is gone after the probe.
+    expect(existsSync(join(dir, 'opt', 'zc-test.mp4'))).toBe(false);
+  }, 20_000);
+});
+
+describe('the box\'s transcode (one per stream)', () => {
+  const TRANSCODE = fileURLToPath(new URL('../../gpu-relay-node/transcode.sh', import.meta.url));
+  const RID = 'A'.repeat(24);
+
+  function setup(over: Record<string, string> = {}, ff = 'exit 1'): NodeJS.ProcessEnv {
+    mkdirSync(join(dir, 'relay'));
+    mkdirSync(join(dir, 'bin'));
+    const vars = { RELAY_NODE_TOKEN: 'tok', RELAY_PUBLIC_BASE: base, RELAY_VIDEO_KBPS: '6000', RELAY_ENCODER: 'nvenc', RELAY_SHIM: '0', RELAY_ZEROCOPY: '1', ...over };
+    writeFileSync(join(dir, 'relay', 'env'), Object.entries(vars).map(([k, v]) => `${k}=${v}`).join('\n') + '\n');
+    writeFileSync(join(dir, 'bin', 'ffmpeg'), `#!/bin/bash\necho "$*" >> ${dir}/ff-args\n${ff}\n`, { mode: 0o755 });
+    return { PATH: `${dir}/bin:${process.env.PATH}`, RELAY_DIR: join(dir, 'relay'), MTX_PATH: `s-${RID}` };
+  }
+  const runs = () => readFileSync(join(dir, 'ff-args'), 'utf8').trim().split('\n');
+
+  it('keeps the frames on the GPU; a stream that path fails gets the old path from then on', async () => {
+    const e = setup();
+    let k = run(TRANSCODE, e);
+    expect(await new Promise((resolve) => k.on('exit', resolve))).toBe(1);
+    k = run(TRANSCODE, e);
+    await new Promise((resolve) => k.on('exit', resolve));
+    const [first, second] = runs();
+    expect(first).toContain('-hwaccel cuda -hwaccel_output_format cuda');
+    expect(first).toContain("scale_cuda=w=-2:h='min(ih,1080)'");
+    expect(first).toContain('-forced-idr 1 -spatial-aq 1');
+    expect(second).toContain('-hwaccel cuda -rtsp_transport');
+    expect(second).not.toContain('hwaccel_output_format');
+    expect(second).toContain("scale=w=-2:h='min(ih,1080)'");
+    expect(existsSync(join(dir, 'relay', `plain-${RID}`))).toBe(true);
+  }, 10_000);
+
+  it('without the all-GPU path or a GPU: decode the old way, x264 on the CPU', async () => {
+    const e = setup({ RELAY_ENCODER: 'x264', RELAY_ZEROCOPY: '0' });
+    const k = run(TRANSCODE, e);
+    await new Promise((resolve) => k.on('exit', resolve));
+    expect(runs()[0]).toContain('-c:v libx264');
+    expect(runs()[0]).not.toContain('hwaccel');
+    expect(existsSync(join(dir, 'relay', `plain-${RID}`))).toBe(false);
+  }, 10_000);
+
+  describe('several qualities', () => {
+    /** setup() plus a relay-sender that notes its arguments and token, then runs `body`. */
+    function ladder(over: Record<string, string> = {}, ff = 'exit 1', body = 'while true; do sleep 0.1; done') {
+      const e = setup({ RELAY_LAYERS: '2', ...over }, ff);
+      writeFileSync(join(dir, 'relay', 'relay-sender'), `#!/bin/bash\necho "$RELAY_NODE_TOKEN $*" >> ${dir}/sender-args\ntrap 'echo TERM >> ${dir}/sender-term; exit 0' TERM\n${body}\n`, { mode: 0o755 });
+      return e;
+    }
+    const senderRuns = () => readFileSync(join(dir, 'sender-args'), 'utf8').trim().split('\n');
+
+    it('one ffmpeg makes 1080p and 720p for the sender and as HLS; the sender gets them on its own ports', async () => {
+      const e = ladder();
+      const k = run(TRANSCODE, e);
+      await new Promise((resolve) => k.on('exit', resolve));
+      const ff = runs()[0];
+      expect(ff).toContain('-hwaccel cuda -hwaccel_output_format cuda');
+      expect(ff).toContain("-filter_complex [0:v]scale_cuda=w=-2:h='min(ih,1080)'[t];[t]split=2[v0][s1];[s1]scale_cuda=w=-2:h='trunc(ih*2/3/2)*2'[v1] -map [v0] -map [v1] -map 0:a:0 -map 0:a:0 -map 0:a:0 -c:v");
+      expect(ff).toContain('-b:v:0 6000k -maxrate:v:0 6000k -bufsize:v:0 12000k -b:v:1 2700k -maxrate:v:1 2700k -bufsize:v:1 5400k -force_key_frames:v');
+      expect(ff).not.toContain('v:2');
+      expect(ff).toContain('-af aresample=async=1 -c:a:0 libopus -c:a:1 aac -c:a:2 aac -b:a 128k');
+      expect(ff).toContain('-f tee');
+      expect(ff).toContain("[f=rtp:select=\\'v:0\\':rtpflags=skip_rtcp]rtp://127.0.0.1:30000?pkt_size=1150|[f=rtp:select=\\'v:1\\':rtpflags=skip_rtcp]rtp://127.0.0.1:30001?pkt_size=1150|[f=rtp:select=\\'a:0\\':rtpflags=skip_rtcp]rtp://127.0.0.1:30002?pkt_size=1150");
+      expect(ff).toContain("[f=hls:select=\\'v:0,v:1,a:1,a:2\\':onfail=ignore");
+      expect(ff).toContain("var_stream_map=\\'v:0,a:0 v:1,a:1\\'");
+      expect(ff).toMatch(new RegExp(`master_pl_name=master\\.m3u8:hls_segment_filename=${dir}/relay/hls-${RID}/[0-9a-f]{8}_%v_%05d\\.ts`));
+      expect(ff).toContain(`]${dir}/relay/hls-${RID}/v%v.m3u8`);
+      expect(senderRuns()[0]).toBe(`tok -whip ${base}/whip/_relay/${RID}?enc=nvenc -video 127.0.0.1:30000,127.0.0.1:30001 -audio 127.0.0.1:30002 -hls-dir ${dir}/relay/hls-${RID} -hls-url ${base}/gpu-relay/feed/${RID}`);
+      // ffmpeg died: the sender went with it, the HLS folder is gone.
+      expect(await until(() => existsSync(join(dir, 'sender-term')), 3000)).toBe(true);
+      expect(existsSync(join(dir, 'relay', `hls-${RID}`))).toBe(false);
+    }, 10_000);
+
+    it('each run takes the next ports; a first run that dies at once gives this stream one quality from then on', async () => {
+      const e = ladder();
+      let k = run(TRANSCODE, e);
+      await new Promise((resolve) => k.on('exit', resolve));
+      expect(existsSync(join(dir, 'relay', `single-${RID}`))).toBe(true);
+      // The all-GPU path did not fail: it is kept for the one quality.
+      expect(existsSync(join(dir, 'relay', `plain-${RID}`))).toBe(false);
+      k = run(TRANSCODE, e);
+      await new Promise((resolve) => k.on('exit', resolve));
+      const second = runs()[1];
+      expect(second).toContain(`-f whip ${base}/whip/_relay/${RID}?enc=nvenc`);
+      expect(second).not.toContain('-f tee');
+      expect(senderRuns()).toHaveLength(1);
+      expect(readFileSync(join(dir, 'relay', 'ports.next'), 'utf8').trim()).toBe('1');
+      // Another stream's run takes the next eight ports.
+      const k2 = run(TRANSCODE, { ...e, MTX_PATH: `s-${'B'.repeat(24)}` });
+      await new Promise((resolve) => k2.on('exit', resolve));
+      expect(senderRuns()[1]).toContain('-video 127.0.0.1:30008,127.0.0.1:30009 -audio 127.0.0.1:30010');
+    }, 10_000);
+
+    it('three qualities when asked for (RELAY_LAYERS=3): 360p added', async () => {
+      const e = ladder({ RELAY_LAYERS: '3' });
+      const k = run(TRANSCODE, e);
+      await new Promise((resolve) => k.on('exit', resolve));
+      const ff = runs()[0];
+      expect(ff).toContain("[t]split=3[v0][s1][s2];[s1]scale_cuda=w=-2:h='trunc(ih*2/3/2)*2'[v1];[s2]scale_cuda=w=-2:h='trunc(ih/3/2)*2'[v2] -map [v0] -map [v1] -map [v2] -map 0:a:0 -map 0:a:0 -map 0:a:0 -map 0:a:0");
+      expect(ff).toContain('-b:v:2 780k');
+      expect(ff).toContain('-c:a:0 libopus -c:a:1 aac -c:a:2 aac -c:a:3 aac');
+      expect(ff).toContain("select=\\'v:0,v:1,v:2,a:1,a:2,a:3\\'");
+      expect(ff).toContain("var_stream_map=\\'v:0,a:0 v:1,a:1 v:2,a:2\\'");
+      expect(senderRuns()[0]).toContain('-video 127.0.0.1:30000,127.0.0.1:30001,127.0.0.1:30002 -audio 127.0.0.1:30003');
+    }, 10_000);
+
+    it('a count it does not know: one quality', async () => {
+      const e = ladder({ RELAY_LAYERS: '5' });
+      const k = run(TRANSCODE, e);
+      await new Promise((resolve) => k.on('exit', resolve));
+      expect(runs()[0]).toContain('-f whip');
+      expect(existsSync(join(dir, 'sender-args'))).toBe(false);
+    }, 10_000);
+
+    it('the sender ending stops ffmpeg', async () => {
+      const e = ladder({}, `trap 'echo TERM >> ${dir}/ff-term; exit 0' TERM\nwhile true; do sleep 0.1; done`, 'sleep 0.3; exit 3');
+      const k = run(TRANSCODE, e);
+      expect(await new Promise((resolve) => k.on('exit', (c) => resolve(c)))).toBe(3);
+      expect(await until(() => existsSync(join(dir, 'ff-term')), 3000)).toBe(true);
+    }, 10_000);
+
+    it('the API asked for one quality (?q=1): one, and no marker', async () => {
+      const e = ladder();
+      for (const q of ['q%3D1', 'x%3Dy%26q%3D1', 'q=1']) {
+        const k = run(TRANSCODE, { ...e, MTX_QUERY: q });
+        await new Promise((resolve) => k.on('exit', resolve));
+      }
+      expect(runs()).toHaveLength(3);
+      for (const r of runs()) expect(r).toContain('-f whip');
+      expect(existsSync(join(dir, 'sender-args'))).toBe(false);
+      expect(existsSync(join(dir, 'relay', `single-${RID}`))).toBe(false);
+      // Other queries change nothing.
+      const k = run(TRANSCODE, { ...e, MTX_QUERY: 'q%3D10' });
+      await new Promise((resolve) => k.on('exit', resolve));
+      expect(runs()[3]).toContain('-f tee');
+    }, 10_000);
+
+    it('without the sender on the box: one quality', async () => {
+      const e = setup({ RELAY_LAYERS: '2' });
+      const k = run(TRANSCODE, e);
+      await new Promise((resolve) => k.on('exit', resolve));
+      expect(runs()[0]).toContain('-f whip');
+      expect(existsSync(join(dir, 'relay', `single-${RID}`))).toBe(false);
+    }, 10_000);
+
+    it('the setup\'s test: 2 s of the clip, no sender, no markers, nothing left behind', async () => {
+      const e = ladder();
+      const k = run(TRANSCODE, { ...e, MTX_PATH: 's-probe', TRANSCODE_PROBE: '/clip.mp4' });
+      expect(await new Promise((resolve) => k.on('exit', (c) => resolve(c)))).toBe(1);
+      expect(runs()[0]).toContain('-t 2 -i /clip.mp4 -filter_complex');
+      expect(runs()[0]).toContain(`${dir}/relay/hls-probe/v%v.m3u8`);
+      expect(existsSync(join(dir, 'sender-args'))).toBe(false);
+      expect(existsSync(join(dir, 'relay', 'single-probe'))).toBe(false);
+      expect(existsSync(join(dir, 'relay', 'hls-probe'))).toBe(false);
+    }, 10_000);
+  });
+
+  it('MediaMTX stopping it stops its ffmpeg too, and that is not counted as a failure', async () => {
+    const e = setup({}, `trap 'echo TERM >> ${dir}/ff-term; exit 0' TERM\nwhile true; do sleep 0.1; done`);
+    const k = run(TRANSCODE, e);
+    expect(await until(() => existsSync(join(dir, 'ff-args')), 3000)).toBe(true);
+    process.kill(k.pid!, 'SIGINT');
+    await new Promise((resolve) => k.on('exit', resolve));
+    expect(await until(() => existsSync(join(dir, 'ff-term')), 3000)).toBe(true);
+    expect(existsSync(join(dir, 'relay', `plain-${RID}`))).toBe(false);
   }, 10_000);
 });

@@ -32,6 +32,12 @@ vi.mock('../../src/lib/users.js', () => ({
   isUserPremium: vi.fn().mockResolvedValue(false),
   getUserStatus: vi.fn().mockResolvedValue({ banned: false, premium: false }),
 }));
+// The GPU relay box's HLS files (lib/relayFeed.ts): a folder while it sends them.
+const boxFeed = vi.hoisted(() => ({ dir: null as string | null }));
+vi.mock('../../src/lib/relayFeed.js', async (orig) => ({
+  ...(await orig<typeof import('../../src/lib/relayFeed.js')>()),
+  liveFeedDir: (name: string) => (name === 'alice-hls' ? boxFeed.dir : null),
+}));
 vi.mock('../../src/lib/streamStats.js', async (orig) => ({
   ...(await orig<typeof import('../../src/lib/streamStats.js')>()),
   recordViewerJoin: vi.fn(),
@@ -39,6 +45,7 @@ vi.mock('../../src/lib/streamStats.js', async (orig) => ({
 
 const ROOM = 'alice-hls';
 const DIR = `/tmp/livekit-recordings/live/${ROOM}`;
+const BOX_DIR = `/tmp/livekit-recordings/relay/hls-test-${process.pid}`;
 
 function room(meta: Record<string, unknown> = {}) {
   return [{ name: ROOM, metadata: JSON.stringify({ title: 't', host: 'alice', visibility: 'public', mode: 'standalone', ...meta }) }];
@@ -70,6 +77,7 @@ beforeAll(async () => {
 afterAll(async () => {
   vi.unstubAllEnvs();
   await rm(DIR, { recursive: true, force: true });
+  await rm(BOX_DIR, { recursive: true, force: true });
 });
 
 beforeEach(async () => {
@@ -77,6 +85,7 @@ beforeEach(async () => {
   await settle();
   vi.clearAllMocks();
   hls._resetHlsForTests();
+  boxFeed.dir = null;
   await rm(DIR, { recursive: true, force: true });
   vi.mocked(lk.roomService.listRooms).mockResolvedValue(room() as never);
   vi.mocked(lk.roomService.listParticipants).mockResolvedValue([host()] as never);
@@ -273,12 +282,15 @@ describe('GET /rooms/:name/hls/:file', () => {
     expect(pl.statusCode).toBe(200);
     expect(pl.headers['content-type']).toBe('application/vnd.apple.mpegurl');
     expect(pl.headers['cache-control']).toBe('public, max-age=1');
+    expect(pl.headers['x-content-type-options']).toBe('nosniff');
     expect(pl.body).toContain('sab_00001.ts');
     const seg = await get('sab_00001.ts');
     expect(seg.statusCode).toBe(200);
     expect(seg.headers['content-type']).toBe('video/mp2t');
     expect(seg.headers['cache-control']).toBe('public, max-age=86400, immutable');
     expect(seg.rawPayload.length).toBe(188);
+    // A browser never treats a segment as anything but video.
+    expect(seg.headers['x-content-type-options']).toBe('nosniff');
     expect((await get('sab_00009.ts')).headers['cache-control']).toBe('no-store');
     expect((await get('index.m3u8')).statusCode).toBe(400);
     expect((await get('..%2Fsecret.ts')).statusCode).toBe(400);
@@ -330,6 +342,95 @@ describe('sweeping HLS sessions', () => {
     // A fresh segment prefix every time: a CDN caches segments as immutable.
     const prefixes = egress.startTrackCompositeEgress.mock.calls.map((c) => c[1].segments.filenamePrefix);
     expect(prefixes[0]).not.toBe(prefixes[1]);
+  });
+});
+
+describe('HLS from a GPU relay box', () => {
+  const get = (file: string) => app.inject({ method: 'GET', url: `/rooms/${ROOM}/hls/${file}` });
+  const boxSends = async () => {
+    await mkdir(BOX_DIR, { recursive: true });
+    await writeFile(`${BOX_DIR}/master.m3u8`, '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6000000\nv0.m3u8\n');
+    await writeFile(`${BOX_DIR}/v1.m3u8`, '#EXTM3U\n#EXTINF:2.000,\nab12cd34_1_00007.ts\n');
+    await writeFile(`${BOX_DIR}/ab12cd34_1_00007.ts`, Buffer.alloc(376));
+    boxFeed.dir = BOX_DIR;
+  };
+
+  it('HLS viewers get the box\'s three qualities, no egress starts', async () => {
+    await boxSends();
+    vi.mocked(lk.roomService.listParticipants).mockResolvedValue([host(), viewer('guest-a'), viewer('carol')] as never);
+    const res = await listen();
+    expect(res.json()).toMatchObject({ delivery: 'hls', hlsUrl: `/rooms/${ROOM}/hls/live.m3u8` });
+    await settle();
+    expect(egress.startTrackCompositeEgress).not.toHaveBeenCalled();
+    expect(hls.hlsSource(ROOM)).toEqual({ dir: BOX_DIR, fromBox: true });
+
+    const master = await get('live.m3u8');
+    expect(master.statusCode).toBe(200);
+    expect(master.headers['cache-control']).toBe('public, max-age=1');
+    expect(master.body).toContain('v0.m3u8');
+    const v1 = await get('v1.m3u8');
+    expect(v1.statusCode).toBe(200);
+    expect(v1.body).toContain('ab12cd34_1_00007.ts');
+    expect((await get('ab12cd34_1_00007.ts')).rawPayload.length).toBe(376);
+    expect((await get('v2.m3u8')).headers['cache-control']).toBe('no-store'); // not written yet
+    expect((await get('v3.m3u8')).statusCode).toBe(400);
+  });
+
+  it('a quality playlist is only the box\'s: from the server\'s egress it is a 404, so the player starts over on live.m3u8', async () => {
+    await listen({ delivery: 'hls' });
+    await settle();
+    await mkdir(DIR, { recursive: true });
+    await writeFile(`${DIR}/live.m3u8`, '#EXTM3U\n');
+    await writeFile(`${DIR}/v0.m3u8`, '#EXTM3U\n');
+    expect((await get('live.m3u8')).statusCode).toBe(200);
+    const v0 = await get('v0.m3u8');
+    expect(v0.statusCode).toBe(404);
+    expect(v0.headers['cache-control']).toBe('no-store');
+  });
+
+  it('the box\'s files stop while HLS viewers watch: the sweep starts the egress', async () => {
+    await boxSends();
+    await listen({ delivery: 'hls' });
+    await settle();
+    expect(egress.startTrackCompositeEgress).not.toHaveBeenCalled();
+    boxFeed.dir = null;
+    vi.mocked(lk.roomService.listParticipants).mockResolvedValue([host(), viewer('guest-h', false)] as never);
+    await hls.sweepHlsSessions();
+    await settle();
+    expect(egress.startTrackCompositeEgress).toHaveBeenCalledTimes(1);
+    expect(hls.hlsSource(ROOM)).toEqual({ dir: DIR, fromBox: false });
+  });
+
+  it('the box\'s files start while the egress runs: the sweep stops the egress', async () => {
+    await listen({ delivery: 'hls' });
+    await settle();
+    await mkdir(DIR, { recursive: true });
+    await writeFile(`${DIR}/live.m3u8`, '#EXTM3U\n');
+    await boxSends();
+    vi.mocked(lk.roomService.listParticipants).mockResolvedValue([host(), viewer('guest-h', false)] as never);
+    await hls.sweepHlsSessions();
+    expect(egress.stopEgress).toHaveBeenCalledWith('EG_hls1');
+    expect(hls.hlsSource(ROOM)).toEqual({ dir: BOX_DIR, fromBox: true });
+    // And back when they stop again, the viewers still there.
+    boxFeed.dir = null;
+    egress.startTrackCompositeEgress.mockResolvedValue({ egressId: 'EG_hls2' });
+    await hls.sweepHlsSessions();
+    await settle();
+    expect(egress.startTrackCompositeEgress).toHaveBeenCalledTimes(2);
+  });
+
+  it('nobody watches over HLS for the idle limit: the room is forgotten', async () => {
+    await boxSends();
+    await listen({ delivery: 'hls' });
+    await settle();
+    vi.mocked(lk.roomService.listParticipants).mockResolvedValue([host()] as never);
+    const spy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + hls.IDLE_STOP_MS + 1000);
+    await hls.sweepHlsSessions();
+    boxFeed.dir = null;
+    await hls.sweepHlsSessions();
+    spy.mockRestore();
+    await settle();
+    expect(egress.startTrackCompositeEgress).not.toHaveBeenCalled();
   });
 });
 

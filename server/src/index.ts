@@ -6,7 +6,8 @@ import { sweepEndedRooms } from './lib/guestBans.js';
 import { sweepPublishStates } from './lib/streamVodPublish.js';
 import { startStreamStatsSampler } from './lib/streamStats.js';
 import { reconcileHeadlessRooms } from './lib/headlessStreams.js';
-import { startGpuRelay } from './lib/gpuRelay.js';
+import { startGpuRelay, relayEnabled } from './lib/gpuRelay.js';
+import { startRelayFeeds } from './lib/relayFeed.js';
 import { startStudioObsRelay } from './lib/studioObsRelay.js';
 import { sweepBacklogs, flushBacklog } from './lib/chatBacklog.js';
 import { reportPredictions, sweepPolls } from './lib/polls.js';
@@ -49,6 +50,8 @@ startMemberAlerts((msg) => server.log.warn(msg));
 void startGpuRelay()
   .catch((err) => server.log.warn({ err }, 'GPU relay start failed'))
   .finally(() => {
+    // The relay boxes' HLS files: the sweep, and what an earlier run left.
+    if (relayEnabled()) startRelayFeeds();
     void reconcileHeadlessRooms();
     void startStudioObsRelay().catch((err) => server.log.warn({ err }, 'studio relay start failed'));
   });

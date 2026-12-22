@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { pickProgramVideoTrack } from './programTrack.js';
 import { roomService } from './livekit.js';
+import { liveFeedDir } from './relayFeed.js';
 import { config } from '../config.js';
 
 /**
@@ -27,6 +28,11 @@ import { config } from '../config.js';
  * the room ends or nobody has watched over HLS for IDLE_STOP_MS. It is a
  * separate egress from the DVR's on purpose: both are bounded (one per stream)
  * and keeping them apart means stopping a DVR never freezes HLS viewers.
+ *
+ * An OBS stream on a GPU relay box that sends several qualities needs no egress:
+ * the box uploads them as HLS (lib/relayFeed.ts) and viewers get its master
+ * playlist, so the player picks the quality. When the box's files stop and
+ * HLS viewers are still there, the egress takes over (and the other way round).
  */
 
 export type Delivery = 'webrtc' | 'hls';
@@ -70,6 +76,8 @@ interface Session {
 const sessions = new Map<string, Session>();
 const starting = new Map<string, Promise<void>>();
 const failedAt = new Map<string, number>();
+/** Rooms whose HLS viewers get the relay box's files (no egress). */
+const boxServed = new Map<string, { meta: HlsRoomMeta; lastViewerAt: number }>();
 
 const safeName = (s: string) => s.replace(/[^A-Za-z0-9_-]/g, '_');
 
@@ -223,6 +231,12 @@ async function startEgress(room: string, meta: HlsRoomMeta, log: LogLike): Promi
  * viewers get WebRTC meanwhile, and is re-thrown to the caller.
  */
 export function ensureHlsSession(room: string, meta: HlsRoomMeta, log: LogLike): Promise<void> {
+  if (!sessions.has(room) && liveFeedDir(room)) {
+    const b = boxServed.get(room);
+    if (b) b.lastViewerAt = Date.now();
+    else boxServed.set(room, { meta, lastViewerAt: Date.now() });
+    return Promise.resolve();
+  }
   const existing = sessions.get(room);
   if (existing) {
     existing.lastViewerAt = Date.now();
@@ -247,15 +261,29 @@ export function ensureHlsSession(room: string, meta: HlsRoomMeta, log: LogLike):
   return pending;
 }
 
-/** Where this room's live playlist and segments are, while HLS runs for it. */
-export function hlsSessionDir(room: string): string | null {
-  return sessions.get(room)?.dir ?? null;
+/**
+ * Where this room's live HLS is: the relay box's files while it sends them
+ * (`fromBox`: a master playlist, master.m3u8, over its qualities), else this
+ * server's egress (one live.m3u8). Null while HLS does not run for the room.
+ */
+export function hlsSource(room: string): { dir: string; fromBox: boolean } | null {
+  const box = liveFeedDir(room);
+  if (box) return { dir: box, fromBox: true };
+  const dir = sessions.get(room)?.dir;
+  return dir ? { dir, fromBox: false } : null;
 }
 
-/** A player fetched the playlist: the session is in use. */
+/** Where this room's live playlist and segments are, while HLS runs for it. */
+export function hlsSessionDir(room: string): string | null {
+  return hlsSource(room)?.dir ?? null;
+}
+
+/** A player fetched a playlist: the session is in use. */
 export function touchHlsSession(room: string): void {
   const s = sessions.get(room);
   if (s) s.lastViewerAt = Date.now();
+  const b = boxServed.get(room);
+  if (b) b.lastViewerAt = Date.now();
 }
 
 /** Stop a room's HLS egress and drop its files. */
@@ -284,10 +312,35 @@ async function pruneSegments(dir: string, now: number) {
  */
 export async function sweepHlsSessions(log: LogLike = console): Promise<void> {
   const now = Date.now();
+  for (const [room, b] of [...boxServed]) {
+    try {
+      const rooms = await roomService.listRooms([room]);
+      if (rooms.length === 0) { boxServed.delete(room); continue; }
+      const parts = await roomService.listParticipants(room);
+      if (parts.some((p) => isHlsViewer(p, b.meta))) b.lastViewerAt = now;
+      if (now - b.lastViewerAt > IDLE_STOP_MS) { boxServed.delete(room); continue; }
+      if (!liveFeedDir(room)) {
+        // The box stopped sending its files (it died, OBS came back direct):
+        // the viewers still on HLS get this server's own.
+        boxServed.delete(room);
+        log.warn({ room }, '[hls] the relay box\'s files stopped, starting the egress');
+        await ensureHlsSession(room, b.meta, log);
+      }
+    } catch (err) {
+      log.warn({ err, room }, '[hls] sweep failed (retrying next pass)');
+    }
+  }
   for (const [room, s] of [...sessions]) {
     try {
       const rooms = await roomService.listRooms([room]);
       if (rooms.length === 0) { await stopHlsSession(room); continue; }
+      if (liveFeedDir(room)) {
+        // The stream's relay box sends its own files now: no egress needed.
+        log.info?.({ room }, '[hls] the relay box sends HLS files, stopping the egress');
+        await stopHlsSession(room);
+        boxServed.set(room, { meta: s.meta, lastViewerAt: s.lastViewerAt });
+        continue;
+      }
       const parts = await roomService.listParticipants(room);
       if (parts.some((p) => isHlsViewer(p, s.meta))) s.lastViewerAt = now;
       if (now - s.lastViewerAt > IDLE_STOP_MS) {
@@ -326,4 +379,5 @@ export function _resetHlsForTests(): void {
   sessions.clear();
   starting.clear();
   failedAt.clear();
+  boxServed.clear();
 }

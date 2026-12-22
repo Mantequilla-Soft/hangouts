@@ -372,7 +372,7 @@ A clip is `{ id, room, host, clipper, source: 'viewer'|'host'|'auto', path, offs
 
 | Route | Auth | Answer |
 |---|---|---|
-| `GET /rooms/:name/hls/:file` | none, no limit | `live.m3u8` (cache 1 s) or a `.ts` segment (cache a day, immutable). 404 `starting` until the first playlist exists. |
+| `GET /rooms/:name/hls/:file` | none, no limit | `live.m3u8` (cache 1 s) or a `.ts` segment (cache a day, immutable). 404 `starting` until the first playlist exists. For an OBS stream whose GPU relay box sends several qualities, `live.m3u8` is a master playlist over `v0.m3u8` (1080p) and `v1.m3u8` (720p), and `v2.m3u8` when a box sends three (same caching); those are 404 (no-store) while the stream's HLS comes from this server. |
 
 `/join` and `/listen` decide the delivery. See the integrator guide, "HLS delivery".
 
@@ -421,12 +421,13 @@ answer every signed-in user; `eligible: false` means the relay is not for them.
 
 | Route | Auth | Body | Answer |
 |---|---|---|---|
-| `GET /gpu-relay/status` | session (also the OBS dock), 60/min | | `{ enabled, eligible, state, since, gpu, location, encoder, error, idleMinutesLeft }`; `state`: `off \| idle \| starting \| ready \| live \| failed`. |
-| `POST /gpu-relay/warm` | session (also the OBS dock), 10/min | | The same answer; rents a box for the caller if they are eligible and have none. |
-| `GET /gpu-relay/node/:file` | none, 60/min | | The box's setup files (`bootstrap.sh`, `transcode.sh`, `nvenc_onegpu.c`, `watchdog.sh`); 404 while the relay is off. |
-| `POST /gpu-relay/node/ready` | `Authorization: Bearer <node token>`, 30/min | `{ node, encoder, note? }` | `{ ok: true }`; 404 unknown node, 401 wrong token. |
+| `GET /gpu-relay/status` | session (also the OBS dock), 60/min | | `{ enabled, eligible, state, since, gpu, location, encoder, error, idleMinutesLeft, region }`; `state`: `off \| idle \| starting \| ready \| live \| failed` (`live` only while the caller's own stream goes through the box, which other streamers may share); `region`: `eu \| us \| asia`, `any` without regions. |
+| `POST /gpu-relay/warm` | session (also the OBS dock), 10/min | | The same answer; if the caller is eligible and has no box, puts them on a box in their region with room, else rents one there (region from the caller's address). |
+| `GET /gpu-relay/node/:file` | none, 60/min | | The box's setup files (`bootstrap.sh`, `transcode.sh`, `nvenc_onegpu.c`, `watchdog.sh`, and the sender's source: `sender-main.go`, `sender-go.mod`, `sender-go.sum`); 404 while the relay is off. |
+| `POST /gpu-relay/node/ready` | `Authorization: Bearer <node token>`, 30/min | `{ node, encoder, note?, cache?, zerocopy?, sessions?, layers? }` | `{ ok: true }`; 404 unknown node, 401 wrong token. `cache`: what a home's volume did for the setup (`none`, `hit`, `filled`); `zerocopy`: `1` when the all-GPU path passed its test; `sessions`: GPU encodes the box runs at once (up to 12 counted); `layers`: how many qualities it sends per stream (`2`: 1080p and 720p; `3` adds 360p), else `1`. |
+| `PUT /gpu-relay/feed/:rid/:file` | `Authorization: Bearer <node token>`, 1500/min | the raw file (playlists 64 KB, segments three times 2 s of the best quality, at least 4 MB) | The box's HLS files of one template stream: `master.m3u8`, `v0.m3u8` to `v2.m3u8`, and `<8 hex>_<0-2>_<number>.ts` segments. A playlist may only name the stream's own files; a segment must be MPEG-TS. 204; 400 other names, a playlist naming anything else or a segment that is not MPEG-TS, 401 wrong token, 404 no such leg (or the studio's OBS source: the box stops uploading), 413 too large, 429 over the stream's upload budget (about three times what its qualities carry), 507 the server's disk nearly full. |
 | `POST /gpu-relay/node/heartbeat` | `Authorization: Bearer <node token>`, 30/min | `{ node, instance?, streaming? }` | The box's watchdog, every minute. `{ keep: true, instance }`, or `{ keep: false, reason }` and the box destroys itself (`reason`: `relay_off` 410, `unknown_node` 404, `denied` 401, `other_box` or `ending` 410). 503 while the API is still loading its records. |
-| `POST /whip/_relay/:rid` | `Authorization: Bearer <node token>`, 30/min | SDP offer (`application/sdp`), `?enc=nvenc\|x264` | 201 SDP answer from the ingress (public UDP candidates first), `Location: /whip/_relay/<rid>`. |
+| `POST /whip/_relay/:rid` | `Authorization: Bearer <node token>`, 30/min | SDP offer (`application/sdp`), `?enc=nvenc\|x264&layers=1\|2\|3` | 201 SDP answer from the ingress (public UDP candidates first), `Location: /whip/_relay/<rid>`. `layers` > 1: a simulcast offer (the first RID is the best quality). 409 when the stream takes one quality only (the studio's OBS source, or an ingress that re-encodes). |
 | `DELETE /whip/_relay/:rid` | `Authorization: Bearer <node token>`, 30/min | | 200; ends the box's leg, not the stream. |
 | `POST /whip/studio/:room/:key` | the room's stream key in the path, 10/min | SDP offer (`application/sdp`) | The studio OBS source's address when the relay is on for the host (`POST /rooms/:name/ingress` hands it out). 201 SDP answer. Through the host's ready box: `Location: /whip/studio/s/<token>`. Otherwise straight from the ingress, `Location` on the ingress. 404 unknown room or key, 415 not SDP. |
 | `PATCH /whip/studio/s/:token` | token in path, 120/min | trickle ICE | passed to the box; 404 unknown token |
@@ -483,7 +484,7 @@ Built-in plugins: chess, fast draw, word guess. Game state travels on the `game`
 inside the handlers and are described above.
 
 <!-- routes:start (generated by server/scripts/list-routes.ts, do not edit by hand) -->
-176 routes.
+177 routes.
 
 | Method | Path | preHandler | Rate limit | Query | Body (`*` = required) |
 |---|---|---|---|---|---|
@@ -524,6 +525,7 @@ inside the handlers and are described above.
 | POST | `/events/:id/start` | requireAuth | none |  |  |
 | GET | `/game-collections` | none | none |  |  |
 | GET | `/games` | none | none |  |  |
+| PUT | `/gpu-relay/feed/:rid/:file` | none | 1500 / 1 minute |  |  |
 | GET | `/gpu-relay/node/:file` | none | 60 / 1 minute |  |  |
 | POST | `/gpu-relay/node/heartbeat` | none | 30 / 1 minute |  |  |
 | POST | `/gpu-relay/node/ready` | none | 30 / 1 minute |  |  |

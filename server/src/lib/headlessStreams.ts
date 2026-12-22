@@ -12,9 +12,10 @@ import { getUserStatus } from './users.js';
 import { recordGoLive, FREE_STREAM_CAP_MS as FREE_CAP_MS } from './streamQuota.js';
 import { onStreamExtra, streamExtraMs } from './liveShop.js';
 import { getTemplateById, setTemplateLastLiveAt, type TemplateDoc } from './streamTemplates.js';
-import { startStandaloneVod, stopStandaloneVod } from '../routes/recording.js';
-import { startDvrSession, stopDvrSession } from '../routes/dvr.js';
-import { relayNodeForStream, openRelayLeg, closeRelayLeg, adoptRelayLeg } from './gpuRelay.js';
+import { startStandaloneVod, stopStandaloneVod, startVodEgress, stopVodEgress } from '../routes/recording.js';
+import { startDvrSession, stopDvrSession, dvrFromBox, moveDvrToServer } from '../routes/dvr.js';
+import { relayNodeForStream, openRelayLeg, closeRelayLeg, adoptRelayLeg, relayLegHasFeed } from './gpuRelay.js';
+import { feedFresh, startBoxVod, dropBoxVod, vodFromBox, addServerVodPart, finishBoxVod } from './relayFeed.js';
 
 /**
  * Forward a headless stream's video as OBS encodes it (H.264) instead of
@@ -71,6 +72,12 @@ const NEVER_PUBLISHED_MS = 60_000;
  * ended, and Hive refuses a second post within 5 minutes anyway.
  */
 const LOST_GRACE_MS = 45_000;
+/**
+ * A stream that records from its relay box's files (replay, rewind) while
+ * publishing without them for this long gets this server's own recording for
+ * the rest (the box died and OBS came back direct, or its files never came).
+ */
+export const BOX_FILES_GRACE_MS = 15_000;
 /** BUFFERING is the ingress waiting on media — usually transient, so longer. */
 const BUFFERING_GRACE_MS = 60_000;
 /** How often a live session re-asserts `broadcasting` (the studio's 15s heartbeat). */
@@ -131,6 +138,13 @@ interface Session {
   /** Published video size (top simulcast layer), sampled from the room. */
   video: { width: number; height: number } | null;
   announced: { ok: boolean; reason?: string } | null;
+  /**
+   * Where the replay and rewind come from: 'box' = the relay box's HLS files
+   * (lib/relayFeed.ts), 'server' = this server's egresses. Set at go-live.
+   */
+  recordFrom?: 'box' | 'server';
+  /** Since when the stream publishes without its box's files (recordFrom 'box'). */
+  boxFilesMissingSince?: number | null;
   ending?: Promise<void>;
 }
 
@@ -276,7 +290,7 @@ const PASS_HEADERS = ['content-type', 'etag', 'link', 'accept-patch'];
  * answer OBS's SDP offer. On any failure, everything created so far is torn
  * down again — a failed connect must not leave a room or ingress behind.
  */
-export async function startHeadlessStream(template: TemplateDoc, offerSdp: string): Promise<StartResult> {
+export async function startHeadlessStream(template: TemplateDoc, offerSdp: string, clientIp?: string): Promise<StartResult> {
   const templateId = template._id.toHexString();
   const owner = template.owner;
 
@@ -287,7 +301,7 @@ export async function startHeadlessStream(template: TemplateDoc, offerSdp: strin
     // OBS coming back while its live session waits out the lost-signal grace:
     // same room, same post, same recording.
     if (current && current.state === 'live' && current.notPublishingSince !== null && !current.resuming) {
-      return resumeHeadlessStream(current, offerSdp);
+      return resumeHeadlessStream(current, offerSdp, clientIp);
     }
     return { ok: false, status: 409, error: 'already_live', message: 'This template is already streaming' };
   }
@@ -330,7 +344,7 @@ export async function startHeadlessStream(template: TemplateDoc, offerSdp: strin
     });
     roomName = room.name;
 
-    const linked = await connectIngress(roomName, owner, offerSdp, premium);
+    const linked = await connectIngress(roomName, owner, offerSdp, premium, clientIp);
     if (!linked.ok) {
       ingressId = linked.ingressId;
       await release();
@@ -385,7 +399,7 @@ async function noteRelayInRoom(roomName: string, relay: { rid: string; nodeId: s
  * straight to the ingress. On failure the ingress (if made) is left for the
  * caller to delete.
  */
-async function connectIngress(roomName: string, owner: string, offerSdp: string, premium: boolean): Promise<IngressLink> {
+async function connectIngress(roomName: string, owner: string, offerSdp: string, premium: boolean, clientIp?: string): Promise<IngressLink> {
   const passthrough = obsPassthrough();
   const info = await ingressClient.createIngress(IngressInput.WHIP_INPUT, {
     name: `headless-${roomName}`,
@@ -419,9 +433,10 @@ async function connectIngress(roomName: string, owner: string, offerSdp: string,
   // GPU relay: the node takes OBS's offer and its ffmpeg publishes into this
   // ingress through /whip/_relay. No ready node, or one that does not answer:
   // OBS goes straight to the ingress, as without the relay.
-  const node = await relayNodeForStream(owner, premium).catch(() => null);
+  const node = await relayNodeForStream(owner, premium, clientIp).catch(() => null);
   if (node) {
-    const r = await openRelayLeg(node, { owner, roomName, streamKey: info.streamKey, offerSdp });
+    // An ingress that re-encodes takes one quality (no simulcast).
+    const r = await openRelayLeg(node, { owner, roomName, streamKey: info.streamKey, offerSdp, single: !obsPassthrough() });
     if (r.ok) {
       return {
         ok: true, ingressId, resourceUrl: r.resourceUrl, resourceAuth: r.resourceAuth,
@@ -475,10 +490,10 @@ async function connectIngress(roomName: string, owner: string, offerSdp: string,
  * stream, the VOD egress (which records the room) carries on, and the go-live
  * extras do not run again. OBS gets a new session token; the old one is dead.
  */
-async function resumeHeadlessStream(s: Session, offerSdp: string): Promise<StartResult> {
+async function resumeHeadlessStream(s: Session, offerSdp: string, clientIp?: string): Promise<StartResult> {
   s.resuming = true;
   try {
-    const linked = await connectIngress(s.roomName, s.owner, offerSdp, s.premium);
+    const linked = await connectIngress(s.roomName, s.owner, offerSdp, s.premium, clientIp);
     if (!linked.ok) {
       if (linked.ingressId) await ingressClient.deleteIngress(linked.ingressId).catch(() => { /* gone */ });
       return linked.result;
@@ -635,6 +650,7 @@ async function checkSession(s: Session): Promise<void> {
   }
   if (status === IngressState_Status.ENDPOINT_PUBLISHING) {
     s.notPublishingSince = null;
+    if (s.recordFrom === 'box') await watchBoxFiles(s, now);
   } else {
     s.notPublishingSince ??= now;
     const grace = status === IngressState_Status.ENDPOINT_BUFFERING ? BUFFERING_GRACE_MS : LOST_GRACE_MS;
@@ -702,16 +718,56 @@ async function goLive(s: Session, video: TrackInfo | undefined, info: IngressInf
   await recordGoLive(s.owner, s.roomName);
   log.info('live', { room: s.roomName, portrait, width: w, height: h, vod: vodAllowed });
 
+  // A relay box that sends several qualities uploads them as HLS files too: the
+  // replay and rewind take its best quality, so this server encodes nothing
+  // (checkSession falls back to the egresses if the files stop).
+  const fromBox = s.relay !== null && relayLegHasFeed(s.relay.rid);
+  s.recordFrom = fromBox ? 'box' : 'server';
+  s.boxFilesMissingSince = null;
   if (vodAllowed) {
-    startStandaloneVod(s.roomName, meta as Parameters<typeof startStandaloneVod>[1], {
-      publish: true, download: false, owner: s.owner,
-      ...(s.premium ? {} : { maxMs: s.capMs }),
-    }, log).catch((err) => log.warn(err, `VOD start failed for ${s.roomName}`));
+    const room = s.roomName;
+    (async () => {
+      if (fromBox) await startBoxVod(room);
+      try {
+        await startStandaloneVod(room, meta as Parameters<typeof startStandaloneVod>[1], {
+          publish: true, download: false, owner: s.owner,
+          ...(s.premium ? {} : { maxMs: s.capMs }),
+          ...(fromBox ? { fromBox: () => finishBoxVod(room, stopVodEgress) } : {}),
+        }, log);
+      } catch (err) {
+        if (fromBox) await dropBoxVod(room);
+        throw err;
+      }
+    })().catch((err) => log.warn(err, `VOD start failed for ${room}`));
   }
   if (tpl.recording.allowClips && s.premium && config.DVR_ENABLED) {
-    startDvrSession(s.roomName, meta, log).catch((err) => log.warn(err, `DVR start failed for ${s.roomName}`));
+    startDvrSession(s.roomName, meta, log, { fromBox }).catch((err) => log.warn(err, `DVR start failed for ${s.roomName}`));
   }
   if (tpl.announce.enabled) void announce(s, portrait);
+}
+
+/**
+ * A stream recording from its relay box's files, publishing right now: are
+ * the files still coming? Without them for BOX_FILES_GRACE_MS, this server
+ * records the rest (its VOD egress joins the replay as a second part, the DVR
+ * moves to its own egress). Never back: one switch per stream at most.
+ */
+async function watchBoxFiles(s: Session, now: number): Promise<void> {
+  if (s.relay && feedFresh(s.relay.rid, now)) { s.boxFilesMissingSince = null; return; }
+  s.boxFilesMissingSince ??= now;
+  if (now - s.boxFilesMissingSince < BOX_FILES_GRACE_MS) return;
+  s.recordFrom = 'server';
+  log.warn({ room: s.roomName }, 'the relay box\'s files stopped: this server records the rest');
+  const meta = { host: s.owner, portrait: (s.video?.height ?? 0) > (s.video?.width ?? 0) };
+  if (vodFromBox(s.roomName)) {
+    try {
+      const part = await startVodEgress(s.roomName, meta, log);
+      addServerVodPart(s.roomName, part.egressId, part.filepath);
+    } catch (err) {
+      log.warn(err, `VOD egress for the rest of ${s.roomName} failed`);
+    }
+  }
+  if (dvrFromBox(s.roomName)) await moveDvrToServer(s.roomName, meta, log).catch((err) => log.warn(err, 'DVR move failed'));
 }
 
 async function announce(s: Session, portrait: boolean): Promise<void> {
@@ -850,7 +906,7 @@ export async function reconcileHeadlessRooms(): Promise<void> {
     // reconnect), but OBS's resource on the node is not known any more.
     const gr = (meta as { gpuRelay?: { rid?: unknown; nodeId?: unknown } }).gpuRelay;
     const relay = gr && typeof gr.rid === 'string' && typeof gr.nodeId === 'string'
-      && adoptRelayLeg({ rid: gr.rid, nodeId: gr.nodeId, owner: meta.host, roomName: r.name, streamKey: ing.streamKey })
+      && adoptRelayLeg({ rid: gr.rid, nodeId: gr.nodeId, owner: meta.host, roomName: r.name, streamKey: ing.streamKey, single: !obsPassthrough() })
       ? { rid: gr.rid, nodeId: gr.nodeId } : null;
     const session: Session = {
       key: meta.whipSession,

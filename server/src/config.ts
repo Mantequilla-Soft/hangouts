@@ -191,6 +191,50 @@ const envSchema = z.object({
   GPU_RELAY_MAX_RTT_MS: z.coerce.number().int().min(0).max(2000).default(0),
   // Video bitrate the box re-encodes to, in kbps.
   GPU_RELAY_VIDEO_KBPS: z.coerce.number().int().min(1000).max(20000).default(6000),
+  // Streams one box carries at once (streamers share a running box before a
+  // new one is rented). Consumer GPUs run a limited number of encoders.
+  GPU_RELAY_STREAMS_PER_BOX: z.coerce.number().int().min(1).max(8).default(4),
+  // Parts of the world to rent boxes in, each with the farthest round trip
+  // (ms) a box there may be from this server, 0 = no limit:
+  // "eu:180,us:90,asia:320". A streamer gets a box in their own region (from
+  // their address), else in the first one listed. Empty = one pool anywhere,
+  // with GPU_RELAY_MAX_RTT_MS.
+  GPU_RELAY_REGIONS: z.string().default('').transform((v, ctx) => {
+    const out: Array<{ region: 'eu' | 'us' | 'asia'; maxRttMs: number }> = [];
+    for (const part of v.split(',').map((s) => s.trim()).filter(Boolean)) {
+      const m = /^(eu|us|asia)(?::(\d{1,4}))?$/i.exec(part);
+      if (!m || out.some((r) => r.region === m[1].toLowerCase())) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: `bad region "${part}" (eu, us or asia, once each, e.g. eu:180)` });
+        return z.NEVER;
+      }
+      out.push({ region: m[1].toLowerCase() as 'eu' | 'us' | 'asia', maxRttMs: Number(m[2] ?? 0) });
+    }
+    return out;
+  }),
+  // Home machines: how many to keep per region ("eu:2,us:2,asia:1"). A home
+  // is a machine where we keep a small vast volume with the box's tools, so a
+  // box rented there is ready in about a minute. Boxes go to a home with a
+  // free GPU first. The volume costs storage all the time (a few cents a day).
+  // Empty = no volumes.
+  GPU_RELAY_HOMES: z.string().default('').transform((v, ctx) => {
+    const out: Partial<Record<'eu' | 'us' | 'asia', number>> = {};
+    for (const part of v.split(',').map((s) => s.trim()).filter(Boolean)) {
+      const m = /^(eu|us|asia):(\d{1,2})$/i.exec(part);
+      if (!m) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: `bad home count "${part}" (e.g. eu:2)` });
+        return z.NEVER;
+      }
+      out[m[1].toLowerCase() as 'eu' | 'us' | 'asia'] = Number(m[2]);
+    }
+    return out;
+  }),
+  // Size of a home's volume in GB (it cannot grow later).
+  GPU_RELAY_HOME_GB: z.coerce.number().int().min(4).max(64).default(8),
+  // Only machines whose volume storage costs at most this (USD per GB per
+  // month) become homes.
+  GPU_RELAY_HOME_MAX_USD_GB_MONTH: z.coerce.number().positive().default(0.25),
+  // A home no box used for this many days is given up (its volume deleted).
+  GPU_RELAY_HOME_IDLE_DAYS: z.coerce.number().int().min(1).max(90).default(14),
   // This API as the box reaches it over the internet: it fetches its setup
   // files from here, reports ready and sends the stream back to
   // `${GPU_RELAY_PUBLIC_BASE}/whip/_relay/...`. Empty = PUBLIC_WHIP_BASE

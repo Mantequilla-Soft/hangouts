@@ -138,7 +138,7 @@ describe('studioObsPublish', () => {
     expect(url).toBe(`http://127.0.0.1:8086/w/${KEY}`);
     expect(init.body).toBe(SDP);
     // The host's box is asked for (warmed) on the way.
-    expect(relay.relayNodeForStream).toHaveBeenCalledWith('alice', false);
+    expect(relay.relayNodeForStream).toHaveBeenCalledWith('alice', false, undefined);
     expect(relay.openRelayLeg).not.toHaveBeenCalled();
   });
 
