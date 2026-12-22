@@ -1088,9 +1088,10 @@ function giveUpReason(h: Home, keptInRegion: number, now: number): string | null
 }
 
 /**
- * Homes against vast's list of our volumes, every STRAY_SWEEP_MS: a new home
- * learns its volume id (found by its name, else as the one new volume on its
- * machine); one whose volume never shows up is forgotten; a volume with our
+ * Homes against vast's list of our volumes, every STRAY_SWEEP_MS: a home whose
+ * volume is gone is forgotten; a new home learns its volume id (found by its
+ * name, else as the one new volume on its machine); one whose volume never
+ * shows up is forgotten; a volume with our
  * name and no home is deleted; homes no longer wanted (failed, never free,
  * unused, more than the region wants) are given up. A volume a box still uses
  * is never touched.
@@ -1104,6 +1105,18 @@ async function sweepHomes(now = Date.now()): Promise<void> {
     return;
   }
   const nameOf = (v: VastVolume) => v.label ?? v.name ?? null;
+  // A home whose volume vast no longer lists (deleted by hand, to swap a home
+  // for another) is forgotten, so its place can go to another volume. Had vast
+  // only left it out, the volume is adopted again while its region wants one.
+  // An empty list is not trusted.
+  if (vols.length > 0) {
+    const listedIds = new Set(vols.map((v) => v.id));
+    for (const h of [...homes.values()]) {
+      if (h.volumeId === null || listedIds.has(h.volumeId) || homeInUse(h._id)) continue;
+      log.info('home volume gone, forgotten', { machine: h._id, volume: h.volumeId, region: h.region });
+      await dropHome(h);
+    }
+  }
   const known = new Set([...homes.values()].map((h) => h.volumeId).filter((id): id is number => id !== null));
   for (const h of [...homes.values()]) {
     if (h.volumeId !== null) continue;

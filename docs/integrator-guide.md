@@ -593,7 +593,8 @@ talks WHIP to `${PUBLIC_WHIP_BASE}/<owner>/<slug>`.
   volumes (named `<label>_home_<region>_<machine id>`, dashes as underscores).
   A volume with such a name and no home is adopted while its region wants one
   (so homes can be chosen by hand: make the volume on the machine with that
-  name), else deleted. A home that failed twice, had no free GPU 20 times in a row when needed, went unused
+  name), else deleted. A home whose volume vast no longer lists is forgotten
+  (to swap a home for another: delete its volume, make the new one). A home that failed twice, had no free GPU 20 times in a row when needed, went unused
   for `GPU_RELAY_HOME_IDLE_DAYS`, or is more than its region wants is given up
   and its volume deleted, never while a box uses it. A volume costs storage all
   the time, with or without a box.

@@ -1077,6 +1077,32 @@ describe('home machines', () => {
     expect(fake.deletedVolumes).not.toContain(64);
   });
 
+  it('a home whose volume vast no longer lists is forgotten and a new volume takes its place in the same sweep; an empty list changes nothing', async () => {
+    Object.assign(config, { GPU_RELAY_HOMES: { eu: 2 } });
+    const ids = () => gr._homesForTests().map((h) => h._id).sort((a, b) => a - b);
+    const vol = (id: number) => ({ id, machine_id: id, label: `hangouts_relay_home_eu_${id}`, instances: [] });
+    gr._putHomeForTests({ _id: 61, region: 'eu', volumeId: 61 });
+    gr._putHomeForTests({ _id: 62, region: 'eu', volumeId: 62 });
+    fake.volumes = [];
+    await gr._sweepForTests();
+    expect(ids()).toEqual([61, 62]);
+    // 62's volume deleted by hand, a new one made on machine 65.
+    fake.volumes = [vol(61), vol(65)];
+    await gr._sweepForTests();
+    expect(ids()).toEqual([61, 65]);
+    expect(gr._homesForTests().find((h) => h._id === 65)?.volumeId).toBe(65);
+    expect(fake.deletedVolumes).toEqual([]);
+  });
+
+  it('a home whose volume is not listed is kept while a box holds it', async () => {
+    await makeHome();
+    fake.volumes = [{ id: 90, machine_id: 5, label: 'hangouts_relay_home_eu_5', instances: [] }];
+    await gr._sweepForTests();
+    expect(gr._homesForTests().map((h) => [h._id, h.volumeId])).toEqual([[11, 77]]);
+    // The region is full: the stray volume is deleted, not adopted.
+    expect(fake.deletedVolumes).toEqual([90]);
+  });
+
   it('a volume with our name and no home is adopted while its region wants one, else deleted; other volumes are left alone', async () => {
     Object.assign(config, {
       GPU_RELAY_REGIONS: [{ region: 'eu', maxRttMs: 0 }, { region: 'us', maxRttMs: 0 }], GPU_RELAY_HOMES: { eu: 1, us: 1 },
