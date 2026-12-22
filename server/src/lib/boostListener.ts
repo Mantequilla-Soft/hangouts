@@ -31,7 +31,7 @@ import { recordBoostTally } from './boostGoals.js';
 import { POINTS_BOOST_MAX, POINTS_BOOST_MIN, POINTS_PER_HBD, earnForBoost } from './points.js';
 import { LiveEffectError, liveSpend, registerLiveEffect } from './liveSpend.js';
 import { noteBoost } from './streamHighlights.js';
-import { publicRoomRef } from './publicRoomRef.js';
+import { publicRoomRef, roomForStandIn } from './publicRoomRef.js';
 import { recordBattleBoost } from './battles.js';
 
 interface BoostTransferInput {
@@ -172,8 +172,15 @@ export async function processBoostTransfer(input: BoostTransferInput, log: (msg:
     return;
   }
 
-  const memo = parseBoostMemo(input.memo);
+  const parsed = parseBoostMemo(input.memo);
   const amount = parseTransferAmount(input.amount);
+  // What the sender's memo named: an unlisted room's stand-in (its name is
+  // its link, and the memo is on chain) or a room name. From here on, the
+  // real room; the payout and refund memos (on chain too) name `written` or
+  // the room's own stand-in, never an unlisted room's name.
+  const written = parsed?.room ?? '';
+  const standsFor = parsed ? await roomForStandIn(written, lk).catch(() => null) : null;
+  const memo = parsed && standsFor ? { ...parsed, room: standsFor } : parsed;
   if (!memo || !amount) {
     const id = boostLedgerId(input.txId, input.opIndex);
     upsertBoostLedgerReceived({
@@ -202,12 +209,13 @@ export async function processBoostTransfer(input: BoostTransferInput, log: (msg:
   try {
     meta = await readRoomMetadata(memo.room, lk);
   } catch (err) {
-    await refundBoost(id, 'room_not_found', input, amount, memo.room, log, err);
+    await refundBoost(id, 'room_not_found', input, amount, written, log, err);
     return;
   }
+  const onChainRoom = publicRoomRef(memo.room, meta.visibility);
 
   if (!boostEnabled(meta)) {
-    await refundBoost(id, 'boosts_disabled', input, amount, memo.room, log);
+    await refundBoost(id, 'boosts_disabled', input, amount, onChainRoom, log);
     return;
   }
 
@@ -216,7 +224,7 @@ export async function processBoostTransfer(input: BoostTransferInput, log: (msg:
 
   const hostAccount = payoutAccount(meta);
   if (!hostAccount) {
-    await refundBoost(id, 'internal_error', input, amount, memo.room, log, 'missing payout recipient');
+    await refundBoost(id, 'internal_error', input, amount, onChainRoom, log, 'missing payout recipient');
     return;
   }
 
@@ -275,7 +283,7 @@ export async function processBoostTransfer(input: BoostTransferInput, log: (msg:
     noteBoost(event.room, event.usdAmount);
     // Channel points for the account that actually sent the money (the
     // points ledger is public: an unlisted room goes there as a stand-in).
-    earnForBoost(input.from?.trim().toLowerCase() || memo.sender, usdAmount, publicRoomRef(memo.room, meta.visibility));
+    earnForBoost(input.from?.trim().toLowerCase() || memo.sender, usdAmount, onChainRoom);
   } catch (err) {
     await handleRejected(id, 'internal_error', log, err);
     return;
@@ -315,7 +323,7 @@ export async function processBoostTransfer(input: BoostTransferInput, log: (msg:
       to: recipient,
       amount: payoutAmount,
       asset: amount.asset,
-      memo: `boost payout:${memo.room}:${input.txId}`,
+      memo: `boost payout:${onChainRoom}:${input.txId}`,
     });
     markBoostPayoutSent(id);
   } catch (err) {

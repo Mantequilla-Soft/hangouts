@@ -1,6 +1,7 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { requireAuth } from '../middleware/requireAuth.js';
 import { verifySessionToken } from '../lib/session.js';
+import { publicRoomRef } from '../lib/publicRoomRef.js';
 import { roomService, generateRoomName, createLivekitToken } from '../lib/livekit.js';
 import { getUserStatus } from '../lib/users.js';
 import { awardScheduledStart } from '../lib/points.js';
@@ -353,6 +354,8 @@ export const eventRoutes: FastifyPluginAsync = async (fastify) => {
       visibility: existing.visibility,
       allowGuests: true,
       eventId: id,
+      // What a Hive boost's memo names instead of an unlisted room (on chain).
+      ...(existing.visibility === 'unlisted' ? { boost: { memoRoom: publicRoomRef(roomName, 'unlisted') } } : {}),
     };
 
     const room = await roomService.createRoom({

@@ -452,6 +452,24 @@ describe('POST /events/:id/start', () => {
     expect(res.json().event.status).toBe('live');
     expect(res.json().room.name).toBe('alice-test-event-abc123');
     expect(setEventStatus).toHaveBeenCalledWith(EVENT_ID, 'live', 'alice-test-event-abc123');
+    // A listed event's room: no boost stand-in needed.
+    expect(JSON.parse(vi.mocked(roomService.createRoom).mock.calls[0][0].metadata!)).not.toHaveProperty('boost');
+  });
+
+  it('an unlisted event\'s room gets the stand-in a Hive boost memo names instead of the room', async () => {
+    const { getEventById, setEventStatus } = await import('../../src/lib/events.js');
+    const { roomService } = await import('../../src/lib/livekit.js');
+    const { publicRoomRef } = await import('../../src/lib/publicRoomRef.js');
+    vi.mocked(getEventById).mockResolvedValue(makeEvent({ visibility: 'unlisted' }));
+    vi.mocked(roomService.createRoom).mockResolvedValue({ name: 'alice-test-event-abc123', metadata: '{}', numParticipants: 0, maxParticipants: 500 } as any);
+    vi.mocked(setEventStatus).mockResolvedValue(makeEvent({ status: 'live', roomName: 'alice-test-event-abc123', visibility: 'unlisted' }));
+
+    const res = await app.inject({ method: 'POST', url: `/events/${EVENT_ID}/start`, headers: { authorization: `Bearer ${await makeToken('alice')}` } });
+
+    expect(res.statusCode).toBe(200);
+    const meta = JSON.parse(vi.mocked(roomService.createRoom).mock.calls[0][0].metadata!);
+    expect(meta.visibility).toBe('unlisted');
+    expect(meta.boost).toEqual({ memoRoom: publicRoomRef('alice-test-event-abc123', 'unlisted') });
   });
 });
 

@@ -7,6 +7,7 @@ import { useStreamContext } from './StandaloneWatch.js';
 import type { BoostConfig } from '@snapie/hangouts-core';
 import { useRoomBoost } from '../../hooks/useRoomBoost.js';
 import { fillLabel } from '../../lib/boostGoals.js';
+import { boostMemo } from '../../lib/boostMemo.js';
 import { boostLabels, type BoostLabels } from '../../lib/boostLabels.js';
 import { StreamBoostGoal, BoostTopSupporters } from './StreamBoostGoal.js';
 
@@ -199,15 +200,9 @@ export function SendBoostDialog({ roomName, boostConfig, onClose, signWrapper, l
 
     const amtStr = amtNum.toFixed(3);
     const nonce = `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
-    const memo = JSON.stringify({
-      version: 1,
-      room: roomName,
-      message: message.trim().slice(0, BOOST_MESSAGE_MAX),
-      sender: username,
-      nonce,
-      // Only meaningful when someone other than the host is on air; the server
-      // re-checks it against the room either way.
-      ...(activeRecipient ? { recipient: activeRecipient } : {}),
+    // On chain for good: an unlisted room goes in as its stand-in (lib/boostMemo.ts).
+    const memo = boostMemo({
+      roomName, boostConfig, message, sender: username, nonce, recipient: activeRecipient, maxMessage: BOOST_MESSAGE_MAX,
     });
 
     setStatus('sending');
@@ -231,7 +226,7 @@ export function SendBoostDialog({ roomName, boostConfig, onClose, signWrapper, l
       setError(err instanceof Error ? err.message : L.errTransfer);
       setStatus('error');
     }
-  }, [username, platformAccount, amount, asset, message, roomName, aioha, activeRecipient, L, boostConfig.minBoostUsd, signWrapper]);
+  }, [username, platformAccount, amount, asset, message, roomName, aioha, activeRecipient, L, boostConfig, signWrapper]);
 
   const amountNum = parseFloat(amount);
   const minUsd = boostConfig.minBoostUsd ?? 0;

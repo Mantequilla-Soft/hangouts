@@ -738,7 +738,12 @@ answer 429 `{ error: 'daily_stream_limit', message, retryAt }`.
 
 A boost is a HIVE or HBD transfer to `BOOST_PLATFORM_ACCOUNT` with the memo
 `{"version":1,"room":"<room>","message":"<text>","sender":"<account>","nonce":"<6-128 chars>","displayName":"...","recipient":"<on-air guest>"}`.
-`SendBoostDialog` builds it and signs through Keychain or `aioha.transfer`.
+`SendBoostDialog` builds it and signs through Keychain or `aioha.transfer`. The memo
+is on chain for good, so for an unlisted room `room` is `meta.boost.memoRoom`
+(`unlisted-<16 hex>`, set when the room is made), not the room's name: that name
+is the room's link. The server finds the room it stands for, and its payout and
+refund memos (`boost payout:<room>:<tx>`, `boost refund:<room>:<tx>: ...`) name
+the stand-in too.
 
 The server polls Hive, then for each transfer: parses the memo, checks the room
 and its boost settings, prices HIVE in USD (CoinGecko, `BOOST_HIVE_USD_*`), pays the

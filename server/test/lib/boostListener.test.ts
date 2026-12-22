@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { processBoostTransfer } from '../../src/lib/boostListener.js';
 import { listBoostLedger } from '../../src/lib/boostLedger.js';
 import { cutBatch } from '../../src/lib/points.js';
+import { publicRoomRef } from '../../src/lib/publicRoomRef.js';
 
 vi.mock('../../src/config.js', () => ({
   config: {
@@ -163,6 +164,39 @@ describe('processBoostTransfer', () => {
     expect(entry?.payoutRecipient).toBe('alice');
     expect(entry?.feeAmount).toBe('0.100');
     expect(entry?.payoutAmount).toBe('1.900');
+  });
+
+  it('an unlisted room\'s stand-in in the memo finds the room; nothing on chain from us names it', async () => {
+    const { sendBoostRefund } = await import('../../src/lib/boostPayout.js');
+    const refund = vi.mocked(sendBoostRefund);
+    refund.mockClear();
+    payout.mockClear();
+    const standIn = publicRoomRef('alice-room-abc123', 'unlisted');
+    const memo = (room: string) => JSON.stringify({ version: 1, room, message: 'Hello host!', sender: 'bob', nonce: 'nonce-abc123' });
+    const lk = makeMockLk(makeRoomMeta({ visibility: 'unlisted' }));
+
+    await processBoostTransfer(baseInput('tx-standin-001', { from: 'bob', memo: memo(standIn) }), noop, lk);
+    // Shown in the real room, kept under it (the host's history asks by name).
+    expect(lk.sendData.mock.calls[0][0]).toBe('alice-room-abc123');
+    expect(listBoostLedger('alice-room-abc123').find((e) => e.txId === 'tx-standin-001')?.status).toBe('payout_sent');
+    // The payout transfer's memo is on chain: the stand-in.
+    expect(payout).toHaveBeenCalledWith(expect.objectContaining({ to: 'alice', memo: `boost payout:${standIn}:tx-standin-001` }));
+
+    // An old client that wrote the unlisted room's name: our payout memo still does not repeat it.
+    payout.mockClear();
+    await processBoostTransfer(baseInput('tx-standin-002', { from: 'bob', memo: memo('alice-room-abc123') }), noop, makeMockLk(makeRoomMeta({ visibility: 'unlisted' })));
+    expect(payout.mock.calls[0][0].memo).toBe(`boost payout:${standIn}:tx-standin-002`);
+
+    // Boosts off: the refund memo names the stand-in.
+    await processBoostTransfer(baseInput('tx-standin-003', { from: 'bob', memo: memo(standIn) }), noop,
+      makeMockLk(makeRoomMeta({ visibility: 'unlisted', boost: { enabled: false } })));
+    expect(refund.mock.calls.at(-1)![0].memo).toBe(`boost refund:${standIn}:tx-standin-003: Boosts are switched off for this stream`);
+
+    // A stand-in for no live room: refunded, under what the sender wrote.
+    const none = { listRooms: vi.fn().mockResolvedValue([]), sendData: vi.fn() } as any;
+    await processBoostTransfer(baseInput('tx-standin-004', { from: 'bob', memo: memo('unlisted-0000000000000000') }), noop, none);
+    expect(refund.mock.calls.at(-1)![0].memo).toBe('boost refund:unlisted-0000000000000000:tx-standin-004: the stream could not receive it');
+    expect(JSON.stringify([...payout.mock.calls, ...refund.mock.calls])).not.toContain('alice-room-abc123');
   });
 
   it('the sender\'s points for a boost in an unlisted stream do not name the room (the points ledger is public)', async () => {

@@ -12,6 +12,9 @@ export interface BoostConfig {
   enabled: boolean;
   minBoostUsd: number;
   creatorPayoutAccount?: string;
+  /** Unlisted rooms only: what a Hive boost's memo names instead of the room.
+   *  The memo is on chain, and an unlisted room's name is its link. */
+  memoRoom?: string;
 }
 
 export type BoostRejectReason =
