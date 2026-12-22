@@ -139,6 +139,9 @@ describe('events storage connection', () => {
   });
 });
 
+/** The clause that keeps unlisted events out of a list for a caller who is nobody in particular. */
+const LISTED = { $or: [{ visibility: { $ne: 'unlisted' } }] };
+
 describe('listEvents', () => {
   it('by default asks for future scheduled events or live ones', async () => {
     const cursor = stubFind([]);
@@ -173,19 +176,34 @@ describe('listEvents', () => {
   it('a single non-scheduled status is matched exactly with no date restriction', async () => {
     stubFind([]);
     await events.listEvents({ status: 'ended' });
-    expect(h.col.find.mock.calls[0][0]).toEqual({ status: 'ended' });
+    expect(h.col.find.mock.calls[0][0]).toEqual({ status: 'ended', $and: [LISTED] });
   });
 
   it('several non-scheduled statuses are matched with $in', async () => {
     stubFind([]);
     await events.listEvents({ status: ['ended', 'cancelled'] });
-    expect(h.col.find.mock.calls[0][0]).toEqual({ status: { $in: ['ended', 'cancelled'] } });
+    expect(h.col.find.mock.calls[0][0]).toEqual({ status: { $in: ['ended', 'cancelled'] }, $and: [LISTED] });
   });
 
   it('filters by host when one is given', async () => {
     stubFind([]);
     await events.listEvents({ status: 'live', host: 'alice' });
-    expect(h.col.find.mock.calls[0][0]).toEqual({ status: 'live', hostUsername: 'alice' });
+    expect(h.col.find.mock.calls[0][0]).toEqual({ status: 'live', hostUsername: 'alice', $and: [LISTED] });
+  });
+
+  it('lists an unlisted event only to its host and those coming, never to anyone else', async () => {
+    stubFind([]);
+    await events.listEvents({ status: 'scheduled' });
+    await events.listEvents({ status: 'scheduled', viewer: 'bob' });
+    expect(h.col.find.mock.calls[0][0].$and).toEqual([LISTED]);
+    // Kept apart from the status $or, which the default query already uses.
+    expect(h.col.find.mock.calls[1][0].$and).toEqual([
+      { $or: [{ visibility: { $ne: 'unlisted' } }, { hostUsername: 'bob' }, { attendees: 'bob' }] },
+    ]);
+    await events.listEvents({ viewer: 'bob' });
+    const q = h.col.find.mock.calls[2][0];
+    expect(q.$or).toHaveLength(2);
+    expect(q.$and[0].$or).toHaveLength(3);
   });
 
   it('honours a small limit and caps a large one at 100', async () => {

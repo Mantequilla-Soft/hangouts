@@ -87,6 +87,10 @@ export async function listEvents(opts: {
   status?: EventStatus | EventStatus[];
   host?: string;
   limit?: number;
+  /** The signed-in caller: unlisted events are listed only for their host and
+   *  for those who said they'd come (they had the link). Nobody else sees one
+   *  in a list: its id gives its room once it is live. */
+  viewer?: string | null;
 }): Promise<EventView[]> {
   const collection = await getCollection();
   if (!collection) return [];
@@ -114,6 +118,12 @@ export async function listEvents(opts: {
   }
 
   if (opts.host) query.hostUsername = opts.host;
+  query.$and = [{
+    $or: [
+      { visibility: { $ne: 'unlisted' } },
+      ...(opts.viewer ? [{ hostUsername: opts.viewer }, { attendees: opts.viewer }] : []),
+    ],
+  }];
 
   try {
     const docs = await collection

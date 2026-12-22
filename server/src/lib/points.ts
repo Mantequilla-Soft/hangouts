@@ -175,8 +175,10 @@ export function liveStreamOf(room: SampleRoom): {
   host: string | null; guest: string | null; guestHere: boolean; onAir: boolean;
   /** Everyone watching (guests too), and the signed-in accounts among them. */
   audience: number; viewers: string[];
+  /** The room's visibility ('unlisted': not named in public records). */
+  visibility?: string;
 } | null {
-  let meta: { mode?: string; host?: string; liveAt?: string; collabGuest?: string } = {};
+  let meta: { mode?: string; host?: string; liveAt?: string; collabGuest?: string; visibility?: string } = {};
   try { meta = JSON.parse(room.metadata || '{}'); } catch { /* not a stream */ }
   // Live streams only (the standalone studio, gone live at least once).
   if (meta.mode !== 'standalone' || !meta.liveAt) return null;
@@ -197,7 +199,7 @@ export function liveStreamOf(room: SampleRoom): {
     if (user) viewers.add(user);
   }
   const guestHere = !!guest && standard.some((p) => pointsAccount(p.identity) === guest);
-  return { host, guest, guestHere, onAir, audience, viewers: [...viewers] };
+  return { host, guest, guestHere, onAir, audience, viewers: [...viewers], ...(meta.visibility ? { visibility: meta.visibility } : {}) };
 }
 
 /**

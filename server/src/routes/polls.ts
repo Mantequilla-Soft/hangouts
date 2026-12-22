@@ -133,7 +133,7 @@ export const pollRoutes: FastifyPluginAsync = async (fastify) => {
     try {
       const p = createPoll(name, request.username, {
         kind: body.kind ?? 'poll', question: body.question, options: body.options, durationSec: body.durationSec,
-        ...(body.membersOnly ? { membersOnly: true } : {}),
+        ...(body.membersOnly ? { membersOnly: true } : {}), visibility: meta.visibility,
       }, streamOffset(meta));
       return reply.code(201).send({ poll: toView(p) });
     } catch (err) { return fail(reply, err); }

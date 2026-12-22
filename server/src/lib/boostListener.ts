@@ -31,6 +31,7 @@ import { recordBoostTally } from './boostGoals.js';
 import { POINTS_BOOST_MAX, POINTS_BOOST_MIN, POINTS_PER_HBD, earnForBoost } from './points.js';
 import { LiveEffectError, liveSpend, registerLiveEffect } from './liveSpend.js';
 import { noteBoost } from './streamHighlights.js';
+import { publicRoomRef } from './publicRoomRef.js';
 import { recordBattleBoost } from './battles.js';
 
 interface BoostTransferInput {
@@ -272,8 +273,9 @@ export async function processBoostTransfer(input: BoostTransferInput, log: (msg:
     recordBoost(event.room, event.recipient, event.sender, event.usdAmount, event.message);
     // Highlight moments (H13): a boost spike suggests a clip.
     noteBoost(event.room, event.usdAmount);
-    // Channel points for the account that actually sent the money.
-    earnForBoost(input.from?.trim().toLowerCase() || memo.sender, usdAmount, memo.room);
+    // Channel points for the account that actually sent the money (the
+    // points ledger is public: an unlisted room goes there as a stand-in).
+    earnForBoost(input.from?.trim().toLowerCase() || memo.sender, usdAmount, publicRoomRef(memo.room, meta.visibility));
   } catch (err) {
     await handleRejected(id, 'internal_error', log, err);
     return;
@@ -373,11 +375,14 @@ export async function processPointsBoost(input: {
   // balance before the token); the boost goes out once that is paid, now or
   // when Magi confirms it (lib/liveSpend.ts). Nothing reached the stream: the
   // points come back. The checker counts them for the recipient's supporters.
+  // It only records the room (its ledger is public: an unlisted room goes as a
+  // stand-in); the effect below keeps the real one.
   const displayName = input.displayName?.slice(0, 64);
   boostLk = lk;
+  const ledgerRoom = publicRoomRef(input.room, meta.visibility);
   const res = await liveSpend<BoostEvent>(
     {
-      user: sender, amount, kind: 'boost', ref: input.room, room: input.room,
+      user: sender, amount, kind: 'boost', ref: ledgerRoom, room: ledgerRoom,
       purpose: { message, recipient, minUsd, ...(displayName ? { displayName } : {}) },
       ...(input.burnTx ? { burnTx: input.burnTx } : {}),
     },

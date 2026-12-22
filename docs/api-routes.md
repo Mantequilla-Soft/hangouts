@@ -300,7 +300,7 @@ side gets in that window decide the winner. Each side keeps its own boosts. The 
 |---|---|---|---|
 | `GET /battles/candidates` | session, 60/min | | `{ streams: [{ room, host, title, thumbnail }], durations }` |
 | `GET /battles/:room` | none | | `{ battle }` |
-| `POST /battles/:room/invite` | session+ban, 10/min | `{ opponent*, durationSec* }` | 201 `{ battle }`. The invite waits 60 s. |
+| `POST /battles/:room/invite` | session+ban, 10/min | `{ opponent*, durationSec* }` | 201 `{ battle }`. The invite waits 60 s. `opponent`: a room name, or a host's account (their listed stream only). |
 | `POST /battles/:room/respond` | session+ban, 20/min | `{ accept* }` | `{ battle }` |
 | `POST /battles/:room/end` | session, 20/min | `{ reason?: 'ended'\|'dropped' }` | `{ battle }`. `dropped` only after the other host has been gone 30 s. |
 | `POST /battles/:room/settle` | session, 20/min | | `{ battle }`, decides the winner once the settle time has passed. |
@@ -386,7 +386,7 @@ guest) minus `BOOST_PLATFORM_FEE_PERCENT`, refunds what it cannot place, and sen
 | Route | Auth | Body | Answer |
 |---|---|---|---|
 | `GET /boosts/config` | none | | `{ enabled, platformAccount, feePercent }` |
-| `GET /boosts/ledger?room=` | none | | Ledger entries kept in memory: `{ id, txId, opIndex, room, sender, message, displayName?, amount, asset, usdAmount?, payoutRecipient?, feeAmount?, payoutAmount?, rejectReason?, ... }` |
+| `GET /boosts/ledger?room=*` | none | | One room's ledger entries kept in memory (400 without `room`): `{ id, txId, opIndex, room, sender, message, displayName?, amount, asset, usdAmount?, payoutRecipient?, feeAmount?, payoutAmount?, rejectReason?, ... }` |
 | `POST /boosts/ingest` | `x-admin-key: BOOST_INGEST_KEY` | `{ txId, opIndex, blockNum, timestamp, to, amount, memo }` | 202 `{ accepted: true }`. Manual reconciliation only; disabled (403) when the key is empty, 503 when boosts are off. |
 
 ## Templates, OBS (headless streams) and the streaming secret
@@ -452,7 +452,7 @@ answer every signed-in user; `eligible: false` means the relay is not for them.
 
 | Route | Auth | Body | Answer |
 |---|---|---|---|
-| `GET /events?status=&host=&limit=` | none | | Array of events. Ended events only when `status=ended`; `live` events whose room is gone flip to `ended`. |
+| `GET /events?status=&host=&limit=` | none (session optional) | | Array of events. Ended events only when `status=ended`; `live` events whose room is gone flip to `ended`. Unlisted events only for their host and attendees (with a session token). |
 | `GET /events/:id` | none | | One event. |
 | `POST /events` | session | `{ title*, scheduledAt* (future ISO), description, coverImage, tags, visibility: 'public'\|'unlisted' }` | 201 event |
 | `PATCH /events/:id` | session, event host | same fields | event (scheduled events only) |
@@ -500,7 +500,7 @@ inside the handlers and are described above.
 | GET | `/battles/candidates` | requireAuth | 60 / 1 minute |  |  |
 | GET | `/boosts/config` | none | none |  |  |
 | POST | `/boosts/ingest` | none | none |  | txId*: string, opIndex*: number, blockNum*: number, timestamp*: number, to*: string, amount*: string, memo*: string |
-| GET | `/boosts/ledger` | none | none | room: string |  |
+| GET | `/boosts/ledger` | none | none | room*: string |  |
 | GET | `/captions/status` | none | none |  |  |
 | GET | `/channels/:owner/membership` | none | 60 / 1 minute |  |  |
 | GET | `/channels/:owner/requests` | none | none |  |  |

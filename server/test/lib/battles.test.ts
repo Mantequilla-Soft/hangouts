@@ -148,6 +148,19 @@ describe('battle flow (LiveKit metadata)', () => {
     expect(lk.battle('badadib-aaa')?.state).toBe('ended');
   });
 
+  it('an unlisted stream is found by its exact room name only, never by its host: the name is its link', async () => {
+    const reject = (p: Promise<unknown>) => p.then(() => null, (e: BattleError) => e);
+    lk.stream('fan-bbb', 'fan', { visibility: 'unlisted' });
+    const e = await reject(inviteBattle({ room: 'badadib-aaa', by: 'badadib', opponent: '@fan', durationSec: 180 }, lk));
+    // The same answer as for someone who is not live: nothing about the stream.
+    expect(e).toMatchObject({ status: 404, code: 'no_stream' });
+    expect(JSON.stringify(e)).not.toContain('fan-bbb');
+    expect(lk.battle('fan-bbb')).toBeNull();
+    // Whoever has the link may still invite it.
+    const ok = await inviteBattle({ room: 'badadib-aaa', by: 'badadib', opponent: 'fan-bbb', durationSec: 180 }, lk);
+    expect(ok.b.room).toBe('fan-bbb');
+  });
+
   it('invites by room name too and refuses the wrong cases', async () => {
     const reject = (p: Promise<unknown>) => p.then(() => null, (e: BattleError) => e);
     expect(await reject(inviteBattle({ room: 'badadib-aaa', by: 'badadib', opponent: 'fan', durationSec: 120 }, lk))).toMatchObject({ status: 400, code: 'bad_duration' });

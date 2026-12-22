@@ -107,17 +107,20 @@ export const boostRoutes: FastifyPluginAsync = async (fastify) => {
     }
   });
 
+  // One room's boosts, for those who have its name (public, no auth). Never
+  // the whole ledger: every row names its room, unlisted ones too.
   fastify.get('/boosts/ledger', {
     schema: {
       querystring: {
         type: 'object',
+        required: ['room'],
         properties: {
-          room: { type: 'string' },
+          room: { type: 'string', minLength: 1 },
         },
       },
     },
   }, async (request, reply) => {
-    const { room } = request.query as { room?: string };
+    const { room } = request.query as { room: string };
     return reply.send(listBoostLedger(room));
   });
 };

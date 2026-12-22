@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { processBoostTransfer } from '../../src/lib/boostListener.js';
 import { listBoostLedger } from '../../src/lib/boostLedger.js';
+import { cutBatch } from '../../src/lib/points.js';
 
 vi.mock('../../src/config.js', () => ({
   config: {
@@ -12,6 +13,7 @@ vi.mock('../../src/config.js', () => ({
     BOOST_PLATFORM_ACTIVE_KEY: '',
     CHECKER_URL: 'https://checker.test',
     STREAM_STATS_SECRET: '',
+    SESSION_SECRET: 'test-session-secret-0123456789abcdef',
   },
 }));
 
@@ -161,6 +163,18 @@ describe('processBoostTransfer', () => {
     expect(entry?.payoutRecipient).toBe('alice');
     expect(entry?.feeAmount).toBe('0.100');
     expect(entry?.payoutAmount).toBe('1.900');
+  });
+
+  it('the sender\'s points for a boost in an unlisted stream do not name the room (the points ledger is public)', async () => {
+    cutBatch();
+    await processBoostTransfer(baseInput('tx-unlisted-001'), noop, makeMockLk());
+    expect(cutBatch().find((r) => r.kind === 'boost')?.ref).toBe('alice-room-abc123');
+
+    await processBoostTransfer(baseInput('tx-unlisted-002'), noop, makeMockLk(makeRoomMeta({ visibility: 'unlisted' })));
+    const row = cutBatch().find((r) => r.kind === 'boost');
+    expect(row?.user).toBe('bob');
+    expect(row?.ref).toMatch(/^unlisted-[0-9a-f]{16}$/);
+    expect(JSON.stringify(row)).not.toContain('alice-room-abc123');
   });
 });
 

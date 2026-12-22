@@ -1,5 +1,6 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { requireAuth } from '../middleware/requireAuth.js';
+import { verifySessionToken } from '../lib/session.js';
 import { roomService, generateRoomName, createLivekitToken } from '../lib/livekit.js';
 import { getUserStatus } from '../lib/users.js';
 import { awardScheduledStart } from '../lib/points.js';
@@ -111,7 +112,14 @@ export const eventRoutes: FastifyPluginAsync = async (fastify) => {
       host?: string;
       limit?: number;
     };
-    const events = await listEvents({ status, host, limit });
+    // Public, but a signed-in caller also gets their own unlisted events and
+    // the ones they said they'd come to (lib/events.ts listEvents).
+    let viewer: string | null = null;
+    const auth = request.headers.authorization;
+    if (auth?.startsWith('Bearer ')) {
+      try { viewer = (await verifySessionToken(auth.slice(7))).sub; } catch { /* listed ones only */ }
+    }
+    const events = await listEvents({ status, host, limit, ...(viewer ? { viewer } : {}) });
     const reconciled = await reconcileLiveEvents(events);
     // Drop stragglers that just got reconciled to `ended` unless the
     // caller explicitly asked for ended events.

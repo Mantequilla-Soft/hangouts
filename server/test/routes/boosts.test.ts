@@ -90,13 +90,14 @@ describe('GET /boosts/ledger', () => {
     app = await buildApp();
   });
 
-  it('returns an empty array when no boosts have been ingested', async () => {
-    const res = await app.inject({ method: 'GET', url: '/boosts/ledger' });
-    expect(res.statusCode).toBe(200);
-    expect(Array.isArray(res.json())).toBe(true);
+  it('never hands out the whole ledger: every row names its room, unlisted ones too', async () => {
+    for (const url of ['/boosts/ledger', '/boosts/ledger?room=']) {
+      const res = await app.inject({ method: 'GET', url });
+      expect(res.statusCode).toBe(400);
+    }
   });
 
-  it('accepts an optional room query parameter without error', async () => {
+  it('answers for one room', async () => {
     const res = await app.inject({ method: 'GET', url: '/boosts/ledger?room=some-room-abc123' });
     expect(res.statusCode).toBe(200);
     expect(Array.isArray(res.json())).toBe(true);
@@ -156,6 +157,22 @@ describe('POST /rooms/:name/boosts/points', () => {
     const { roomService } = await import('../../src/lib/livekit.js');
     const [call] = vi.mocked(roomService.sendData).mock.calls;
     expect(call[3]).toMatchObject({ topic: 'boost' });
+  });
+
+  it('in an unlisted stream the checker records a stand-in (its ledger is public), the boost still lands in the room', async () => {
+    const { roomService } = await import('../../src/lib/livekit.js');
+    vi.mocked(roomService.listRooms).mockResolvedValue([{
+      name: ROOM,
+      metadata: JSON.stringify({ host: 'alice', visibility: 'unlisted', boost: { enabled: true, minBoostUsd: 0.5 } }),
+    }] as any);
+    const res = await send({ amount: 5000, message: 'hi' });
+    expect(res.statusCode).toBe(201);
+    const [spend] = checker.callsTo('POST /points/internal/spend');
+    expect(spend.body.ref).toMatch(/^unlisted-[0-9a-f]{16}$/);
+    expect(spend.body.room).toBe(spend.body.ref);
+    expect(JSON.stringify(spend.body)).not.toContain(ROOM);
+    const [call] = vi.mocked(roomService.sendData).mock.calls;
+    expect(call[0]).toBe(ROOM);
   });
 
   it('flags a points boost under the host minimum like any other', async () => {

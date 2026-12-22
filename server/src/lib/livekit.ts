@@ -1,3 +1,4 @@
+import { randomInt } from 'node:crypto';
 import { RoomServiceClient, AccessToken } from 'livekit-server-sdk';
 import { config } from '../config.js';
 
@@ -16,10 +17,16 @@ export const roomService = new RoomServiceClient(
  * while staying unique and still saying who is streaming. `title` is kept in
  * the signature (and ignored) so callers don't need changing.
  */
+const ROOM_ID_CHARS = 'abcdefghijklmnopqrstuvwxyz0123456789';
+
 export function generateRoomName(username: string, _title: string): string {
-  // 7 chars of base36 ≈ 78 billion combinations — collision risk is nil at any
-  // plausible room count, and it stays short.
-  const id = Math.random().toString(36).slice(2, 9);
+  // 7 chars of base36 ≈ 78 billion combinations: collision risk is nil at any
+  // plausible room count, and it stays short. From a secure source: for an
+  // unlisted room the name is the only thing that lets people in, and
+  // Math.random's next values can be worked out from ones seen before. Always
+  // 7: clients strip `-[a-z0-9]{7}` to get the host.
+  let id = '';
+  for (let i = 0; i < 7; i++) id += ROOM_ID_CHARS[randomInt(ROOM_ID_CHARS.length)];
   return `${username}-${id}`;
 }
 

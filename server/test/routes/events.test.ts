@@ -86,6 +86,19 @@ describe('GET /events', () => {
     expect(listEvents).toHaveBeenCalledWith({ status: 'live', host: 'alice', limit: 5 });
   });
 
+  it('a signed-in caller is passed on, so their own unlisted events and the ones they join are listed for them', async () => {
+    const { listEvents } = await import('../../src/lib/events.js');
+    vi.mocked(listEvents).mockResolvedValue([]);
+
+    await app.inject({ method: 'GET', url: '/events', headers: { authorization: `Bearer ${await makeToken('bob')}` } });
+    expect(listEvents).toHaveBeenLastCalledWith({ status: undefined, host: undefined, limit: undefined, viewer: 'bob' });
+
+    // A bad token is no error (the list is public), it just lists nothing unlisted.
+    const res = await app.inject({ method: 'GET', url: '/events', headers: { authorization: 'Bearer nope' } });
+    expect(res.statusCode).toBe(200);
+    expect(listEvents).toHaveBeenLastCalledWith({ status: undefined, host: undefined, limit: undefined });
+  });
+
   it('returns 200 with empty array when no events', async () => {
     const { listEvents } = await import('../../src/lib/events.js');
     vi.mocked(listEvents).mockResolvedValue([]);
