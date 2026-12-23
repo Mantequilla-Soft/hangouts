@@ -186,6 +186,8 @@ const HOME_MIN_RELIABILITY = 0.98;
 const NO_BOX_COUNTRIES = ['CN'];
 /** In the offers we ping, 100 ms of round trip weigh like this much USD per hour. */
 const USD_PER_100_MS = 0.03;
+/** Without a round-trip limit, an offer that does not answer the ping is ordered as if this far. */
+const NO_LIMIT_SILENT_MS = 100;
 /** How often all our labelled boxes are checked against our records. */
 const STRAY_SWEEP_MS = 10 * 60_000;
 const DAY_MS = 24 * 60 * 60_000;
@@ -707,19 +709,22 @@ let pingImpl: (ip: string) => Promise<number | null> = systemPing;
  * Ping the home offers and the first others: drop the ones that answer from
  * farther than the region allows (silent ones stay), and order each group by
  * price plus round trip (USD_PER_100_MS; a silent one counts as at the
- * limit). Homes stay in front: a box there is ready in about a minute. No
- * limit set: no pings, order unchanged.
+ * limit, or as NO_LIMIT_SILENT_MS without one). Homes stay in front: a box
+ * there is ready in about a minute. Without a limit nothing is dropped, but
+ * the order still weighs the round trip: the cheapest offer is often a host
+ * with a poor line (one in California answered from 200 ms and more, with
+ * every connection as slow, and its viewers' HLS stalled for seconds).
  */
 async function nearOffers(homeOffers: VastOffer[], others: VastOffer[], region: PoolRegion): Promise<VastOffer[]> {
-  const max = maxRttFor(region);
-  if (max <= 0) return [...homeOffers, ...others];
+  const limit = maxRttFor(region);
+  const max = limit > 0 ? limit : NO_LIMIT_SILENT_MS;
   const head = others.slice(0, PING_OFFERS);
   const pinged = [...homeOffers, ...head];
   const rtts = await Promise.all(pinged.map((o) => (o.public_ipaddr ? pingImpl(o.public_ipaddr.trim()).catch(() => null) : Promise.resolve(null))));
   const rttOf = new Map<VastOffer, number | null>(pinged.map((o, i) => [o, rtts[i]]));
   const near = (o: VastOffer) => {
     const rtt = rttOf.get(o) ?? null;
-    if (rtt !== null && rtt > max) {
+    if (limit > 0 && rtt !== null && rtt > limit) {
       log.info('skipping a far-away offer', { offer: o.id, location: o.geolocation, rttMs: rtt });
       return false;
     }
@@ -894,20 +899,34 @@ async function destroyNode(n: RelayNode, reason: string): Promise<void> {
 /**
  * Reach the box's WHIP port: any HTTP answer means MediaMTX is up and the
  * port is open from outside (some hosts' "direct" ports are not). Returns the
- * round trip in ms (a plain HTTP request is about two: connect + request; the
- * best of three), or null when unreachable.
+ * round trip in ms, or null when unreachable. The first request opens the
+ * connection and is not timed; the next three go over that open connection
+ * (fetch keeps it alive once the answer is read), one round trip each, and
+ * the best counts. (Halving whole requests, as before, gave half a round trip
+ * whenever fetch reused the connection, so a box twice as far as the limit
+ * passed.)
  */
 async function probe(n: RelayNode): Promise<number | null> {
   if (!n.ip || !n.whipPort) return null;
+  const url = `http://${n.ip}:${n.whipPort}/`;
+  const ask = async (): Promise<void> => {
+    const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
+    await res.arrayBuffer().catch(() => undefined);
+  };
+  try {
+    await ask();
+  } catch {
+    return null;
+  }
   let best: number | null = null;
   for (let i = 0; i < 3; i++) {
     const t0 = performance.now();
     try {
-      await fetch(`http://${n.ip}:${n.whipPort}/`, { signal: AbortSignal.timeout(5000) });
+      await ask();
     } catch {
       return null;
     }
-    const rtt = (performance.now() - t0) / 2;
+    const rtt = performance.now() - t0;
     best = best === null ? rtt : Math.min(best, rtt);
   }
   return best === null ? null : Math.round(best);
