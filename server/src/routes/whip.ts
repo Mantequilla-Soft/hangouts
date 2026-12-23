@@ -6,7 +6,7 @@ import { HIVE_ACCOUNT_RE, SLUG_RE } from '../lib/streamTemplateInput.js';
 import { checkStreamSecret, findTemplateBySlug, StoreUnavailableError } from '../lib/streamTemplates.js';
 import {
   startHeadlessStream, forwardWhipPatch, endWhipSession, getSessionByToken,
-  isTemplateBusy, capCooldownRemaining, noteHeadlessRefusal,
+  capCooldownRemaining, noteHeadlessRefusal,
 } from '../lib/headlessStreams.js';
 import { isRelayTestUser, relayPublish, relayUnpublish, relayPublicBase } from '../lib/gpuRelay.js';
 import {
@@ -24,7 +24,8 @@ import {
  * LiveKit ingress (lib/headlessStreams.ts). The Location we return is OUR
  * session URL (/whip/s/<token>) — never the ingress's own, which embeds the
  * LiveKit stream key. PATCH (trickle ICE / ICE restart) and DELETE (Stop) on
- * that URL are proxied / turned into a full teardown.
+ * that URL are proxied / end the stream (a live one once OBS has not come
+ * back for a few seconds: OBS also sends DELETE before it reconnects).
  *
  * Errors are plain text (WHIP clients like OBS show the body verbatim).
  */
@@ -96,9 +97,9 @@ export const whipRoutes: FastifyPluginAsync = async (fastify) => {
         reply.header('Retry-After', String(Math.ceil(cooldown / 1000)));
         return plain(reply, 429, 'Your last stream reached its time limit. You can go live again shortly.');
       }
-      if (isTemplateBusy(template._id.toHexString())) {
-        return plain(reply, 409, 'This template is already live. Stop the other stream first.');
-      }
+      // A template that is already live: startHeadlessStream decides. OBS
+      // coming back into its own stream (after a drop or its DELETE) resumes
+      // the same room; a second OBS gets 409.
       const result = await startHeadlessStream(template, request.body as string, request.ip);
       if (!result.ok) return plain(reply, result.status, result.message);
 

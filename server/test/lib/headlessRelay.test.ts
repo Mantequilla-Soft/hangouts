@@ -244,7 +244,7 @@ describe('replay and rewind from the relay box\'s files', () => {
     setIngress([...lk.ingresses.keys()][0], IngressState_Status.ENDPOINT_PUBLISHING, { width: 1920, height: 1080 });
     publishHost(room, { width: 1920, height: 1080 });
     await vi.advanceTimersByTimeAsync(2600);
-    return { t, room };
+    return { t, r, room };
   }
 
   it('a box that sends three qualities: replay and rewind take its files, no egress', async () => {
@@ -279,6 +279,27 @@ describe('replay and rewind from the relay box\'s files', () => {
     boxFiles.fresh = false;
     await vi.advanceTimersByTimeAsync(60_000);
     expect(rec.startVodEgress).toHaveBeenCalledTimes(1);
+  });
+
+  it('the box dies (its files stop, the ingress still says publishing) and OBS gives up with a DELETE: the room waits 2 minutes for a Start', async () => {
+    const { t, r, room } = await liveThroughBox();
+    boxFiles.fresh = false;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(await hs.endWhipSession(r.sessionToken)).toBe(true);
+    await vi.advanceTimersByTimeAsync(100_000);
+    expect([...lk.rooms.keys()]).toEqual([room]);
+    // The streamer presses Start: no ready box, so straight to the ingress, same room.
+    vi.mocked(relay.relayNodeForStream).mockResolvedValue(null);
+    const again = await hs.startHeadlessStream(t, 'v=0 obs again');
+    expect(again.ok).toBe(true);
+    expect([...lk.rooms.keys()]).toEqual([room]);
+  });
+
+  it('a DELETE while the box still sends its files (Stop pressed): the stream ends 10 s later', async () => {
+    const { r } = await liveThroughBox();
+    expect(await hs.endWhipSession(r.sessionToken)).toBe(true);
+    await vi.advanceTimersByTimeAsync(12_500);
+    expect(lk.rooms.size).toBe(0);
   });
 
   it('a replay that cannot start drops the box\'s take', async () => {

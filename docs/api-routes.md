@@ -408,9 +408,9 @@ Errors carry `error`: `invalid_input` 400, `not_found` 404, `name_taken` 409,
 | `GET /stream-secret` | session+ban, 30/5 min | | `{ secret }` (created on first call). |
 | `POST /stream-secret/reset` | session+ban, 10/5 min | | `{ secret }`. Running streams keep going. |
 | `GET /overlay/:key` | key in path, 120/min | | `{ live, room }`, for the OBS chat overlay (browser dock). |
-| `POST /whip/:owner/:slug` | `Authorization: Bearer <streaming secret>`, 10/min | SDP offer (`application/sdp`) | 201 SDP answer, `Location: /whip/s/<token>`. |
+| `POST /whip/:owner/:slug` | `Authorization: Bearer <streaming secret>`, 10/min | SDP offer (`application/sdp`) | 201 SDP answer, `Location: /whip/s/<token>`. A template that is live: OBS coming back after a drop or its DELETE continues the same room, else 409. |
 | `PATCH /whip/s/:token` | token in path, 120/min | trickle ICE | proxied to the ingress |
-| `DELETE /whip/s/:token` | token in path, 30/min | | 200, ends the stream |
+| `DELETE /whip/s/:token` | token in path, 30/min | | 200; the token is dead. A live stream ends 10 s later (2 minutes when its media had already stopped) unless OBS connects again; anything else ends now. |
 
 Template fields: `name*, title*, description, thumbnail (http(s) URL), tags (max 10), language, visibility, boost: { enabled, minBoostUsd, creatorPayoutAccount }, recording: { publishVod, allowClips }, announce: { enabled, community, communityTitle, declineRewards, rewardPowerup, beneficiaries }`. The answer adds `id, owner, slug, whipUrl, createdAt, updatedAt, lastLiveAt`.
 
