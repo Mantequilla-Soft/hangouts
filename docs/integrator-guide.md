@@ -681,8 +681,15 @@ talks WHIP to `${PUBLIC_WHIP_BASE}/<owner>/<slug>`.
   answers from farther than the round-trip limit is destroyed and another machine
   is tried (4 tries; a failed machine is skipped for 24 hours). The limit is the
   box's region's (`GPU_RELAY_REGIONS`), or `GPU_RELAY_MAX_RTT_MS` without regions.
-  Hosts' country labels are often wrong, so offers are pinged before renting when
-  there is a limit.
+  Hosts' country labels are often wrong, so offers are pinged before renting.
+  With a limit, the ones that answer from farther are skipped; with or without
+  one, the pinged offers go by price plus round trip, so a cheap host with a
+  slow line loses to one a little dearer and much closer. Set a limit for each
+  region all the same: the cheapest offer is often a host whose every
+  connection is slow (one in California answered from 200 ms and more, and its
+  viewers' HLS stalled for seconds), and without a limit it is still taken when
+  nothing better is free. The box's own round trip is measured once it is up:
+  over an open connection to its WHIP port, best of three.
 - A box nobody streams through is destroyed after `GPU_RELAY_IDLE_MIN`, and
   after `GPU_RELAY_MAX_HOURS` in any case; a box carrying a stream is never cut
   off. A ready box that its host stops, or that stops answering while idle, is
@@ -828,7 +835,7 @@ value). Required ones have no default.
 | `GPU_RELAY_MAX_RTT_MS` | `0` | Round trip from the API to a box; offers and booted boxes farther away are skipped. `0` = no limit. Only without `GPU_RELAY_REGIONS`: with regions, each region's own limit applies. |
 | `GPU_RELAY_VIDEO_KBPS` | `6000` | Video bitrate the box sends on. |
 | `GPU_RELAY_STREAMS_PER_BOX` | `4` | Streamers who share one box (1 to 8); fewer on a box whose GPU runs too few encodes for its streams' qualities. |
-| `GPU_RELAY_REGIONS` | empty | Regions to rent in with each one's round-trip limit in ms (`eu:180,us:90,asia:320`; `0` = no limit). Empty = one pool anywhere, with `GPU_RELAY_MAX_RTT_MS`. `GPU_RELAY_COUNTRIES`, when set, still applies on top. |
+| `GPU_RELAY_REGIONS` | empty | Regions to rent in with each one's round-trip limit in ms (`eu:180,us:90,asia:320`; `0` = no limit, offers still ordered by price plus round trip). Empty = one pool anywhere, with `GPU_RELAY_MAX_RTT_MS`. `GPU_RELAY_COUNTRIES`, when set, still applies on top. |
 | `GPU_RELAY_HOMES` | empty | Home machines to keep per region (`eu:2,us:2,asia:1`); each holds a small vast volume so boxes there start fast. Needs `GPU_RELAY_REGIONS`. Empty = no volumes (existing ones are deleted). |
 | `GPU_RELAY_HOME_GB`, `GPU_RELAY_HOME_MAX_USD_GB_MONTH`, `GPU_RELAY_HOME_IDLE_DAYS` | `8`, `0.25`, `14` | Size of a home's volume (fixed once made); the most its storage may cost (USD per GB per month); days unused before a home is given up. |
 | `GPU_RELAY_PUBLIC_BASE` | empty (`PUBLIC_WHIP_BASE` without `/whip`) | Base URL the boxes reach this API on. |

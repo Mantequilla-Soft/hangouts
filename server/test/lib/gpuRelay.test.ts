@@ -95,6 +95,8 @@ async function readyNode(owner = 'badadib') {
 
 beforeEach(() => {
   gr._resetGpuRelayForTests();
+  // Offers are pinged even without a round-trip limit: never the real ping in tests.
+  gr._setPingForTests(async () => null);
   Object.assign(config, {
     GPU_RELAY_MODE: 'allowlist', VAST_API_KEY: 'k', GPU_RELAY_USERS: new Set(['badadib']),
     GPU_RELAY_MAX_USD_HOUR: 0.3, GPU_RELAY_COUNTRIES: [], GPU_RELAY_VIDEO_KBPS: 6000,
@@ -343,14 +345,48 @@ describe('node lifecycle', () => {
     expect(n.phase).toBe('booting');
   });
 
-  it('does not ping offers at all while no round-trip limit is set', async () => {
-    const ping = vi.fn(async () => 999);
+  it('without a round-trip limit still pings, drops nothing, and weighs the round trip in the order', async () => {
+    // The cheapest is a host with a poor line; a cent more buys one 180 ms closer (worth 5.4 cents).
+    fake.offers = [
+      offer({ id: 1, machine_id: 11, dph_total: 0.062, public_ipaddr: '198.51.100.200' }),
+      offer({ id: 2, machine_id: 22, dph_total: 0.072, public_ipaddr: '198.51.100.4' }),
+    ];
+    const ping = vi.fn(async (ip: string) => (ip === '198.51.100.200' ? 200 : 20));
     gr._setPingForTests(ping);
-    fake.offers = [offer({ public_ipaddr: '198.51.100.200' })];
     gr.ensureNode('badadib');
     await gr._settleForTests();
-    expect(ping).not.toHaveBeenCalled();
-    expect(fake.created).toHaveLength(1);
+    expect(ping).toHaveBeenCalledTimes(2);
+    expect(fake.created.map((c) => c.offerId)).toEqual([2]);
+
+    // Nothing is dropped for being far: with only the far one, it is rented.
+    gr._resetGpuRelayForTests();
+    fake.instances.clear(); fake.created.length = 0;
+    gr._setPingForTests(async () => 400);
+    fake.offers = [offer({ id: 3, machine_id: 33, public_ipaddr: '198.51.100.200' })];
+    gr.ensureNode('badadib');
+    await gr._settleForTests();
+    expect(fake.created.map((c) => c.offerId)).toEqual([3]);
+  });
+
+  it("measures a ready box's round trip over an open connection: the request that opens it is not counted", async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const n = gr.ensureNode('badadib')!;
+    await gr._settleForTests();
+    bootInstance(n.instanceId!);
+    await gr.nodeReady(n.id, tokenOf(0), 'nvenc');
+    const probes = () => fetchMock.mock.calls.filter(([u]) => String(u) === 'http://192.0.2.37:38921/').length;
+    const before = probes();
+    // performance.now() before and after each timed request: 150, 90 and 120 ms.
+    const marks = [0, 150, 1000, 1090, 2000, 2120];
+    const slow = vi.spyOn(performance, 'now').mockImplementation(() => marks.shift() ?? 5000);
+    try {
+      await gr._tickForTests();
+    } finally {
+      slow.mockRestore();
+    }
+    expect(probes() - before).toBe(4);
+    expect(n.phase).toBe('ready');
+    expect(n.rttMs).toBe(90);
   });
 
   it('logs why the box fell back from the GPU encoder, cleaned of anything odd', async () => {
@@ -925,7 +961,7 @@ describe('regions', () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     const slow = vi.spyOn(performance, 'now');
     let t = 0;
-    slow.mockImplementation(() => (t += 200)); // every probe of the box: 100 ms
+    slow.mockImplementation(() => (t += 100)); // every request to the box: 100 ms
     gr._setPingForTests(async () => 10); // the offers answer the ping from close by
     try {
       // A global limit left from the one-pool days; the us region has none: the box is fine there.
