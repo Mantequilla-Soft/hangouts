@@ -73,6 +73,19 @@ const NEVER_PUBLISHED_MS = 60_000;
  */
 const LOST_GRACE_MS = 45_000;
 /**
+ * OBS sends its WHIP DELETE both when the streamer presses Stop and when its
+ * connection dropped, before it reconnects (obs-webrtc WHIPOutput::StopThread).
+ * So a DELETE on a live stream ends it only if no connect for the template
+ * follows (endWhipSession); one that does resumes the same room. The wait:
+ *  - STOP_WAIT_MS while the media still flowed at the DELETE: Stop pressed, or
+ *    a clean drop that OBS retries 2 s later;
+ *  - RESTART_WAIT_MS when it had already stopped: OBS gave up on a dead
+ *    connection (its relay box died, say). OBS reports that as failed and does
+ *    not retry; the streamer has to press Start again.
+ */
+const STOP_WAIT_MS = 10_000;
+const RESTART_WAIT_MS = 120_000;
+/**
  * A stream that records from its relay box's files (replay, rewind) while
  * publishing without them for this long gets this server's own recording for
  * the rest (the box died and OBS came back direct, or its files never came).
@@ -135,6 +148,12 @@ interface Session {
   ingress: IngressSummary | null;
   /** Set while OBS reconnects into this session's room. */
   resuming?: boolean;
+  /**
+   * OBS sent its DELETE (endWhipSession): the session's token is dead, and the
+   * stream ends `stopWaitMs` later unless a connect resumes it.
+   */
+  stoppedAt?: number | null;
+  stopWaitMs?: number;
   /** Published video size (top simulcast layer), sampled from the room. */
   video: { width: number; height: number } | null;
   announced: { ok: boolean; reason?: string } | null;
@@ -298,12 +317,13 @@ export async function startHeadlessStream(template: TemplateDoc, offerSdp: strin
   // one template (OBS retrying fast) must not both get a room.
   if (byTemplate.has(templateId)) {
     const current = sessions.get(byTemplate.get(templateId)!);
-    // OBS coming back while its live session waits out the lost-signal grace:
-    // same room, same post, same recording.
-    if (current && current.state === 'live' && current.notPublishingSince !== null && !current.resuming) {
+    // OBS coming back while its live session waits out the lost-signal grace,
+    // or after its DELETE: same room, same post, same recording.
+    if (current && current.state === 'live' && !current.resuming
+      && (current.notPublishingSince !== null || current.stoppedAt != null)) {
       return resumeHeadlessStream(current, offerSdp, clientIp);
     }
-    return { ok: false, status: 409, error: 'already_live', message: 'This template is already streaming' };
+    return { ok: false, status: 409, error: 'already_live', message: 'This template is already live. Stop the other stream first.' };
   }
   byTemplate.set(templateId, RESERVED);
   lastEnds.delete(templateId);
@@ -502,7 +522,7 @@ async function resumeHeadlessStream(s: Session, offerSdp: string, clientIp?: str
     if (s.state !== 'live') {
       await ingressClient.deleteIngress(linked.ingressId).catch(() => { /* gone */ });
       if (linked.relay) await closeRelayLeg(linked.relay.rid, { url: linked.resourceUrl, auth: linked.resourceAuth });
-      return { ok: false, status: 409, error: 'already_live', message: 'This template is already streaming' };
+      return { ok: false, status: 409, error: 'already_live', message: 'This template is already live. Stop the other stream first.' };
     }
     await ingressClient.deleteIngress(s.ingressId).catch(() => { /* already gone */ });
     // The dead connection's relay leg (if any) goes with it.
@@ -518,6 +538,7 @@ async function resumeHeadlessStream(s: Session, offerSdp: string, clientIp?: str
     s.ingress = summarize(linked.info);
     // A full grace for the new connection to start publishing.
     s.notPublishingSince = Date.now();
+    s.stoppedAt = null;
     sessions.set(key, s);
     byTemplate.set(s.templateId, key);
     // Restart reconcile re-adopts a room by this key.
@@ -533,7 +554,9 @@ async function resumeHeadlessStream(s: Session, offerSdp: string, clientIp?: str
 // ── WHIP session operations ──────────────────────────────────────────────────
 
 export function getSessionByToken(token: string): Session | null {
-  return sessions.get(hashSessionToken(token)) ?? null;
+  const s = sessions.get(hashSessionToken(token));
+  // After OBS's DELETE its token is dead, while the session may still wait for a reconnect.
+  return s && s.stoppedAt == null ? s : null;
 }
 
 /** Forward a WHIP PATCH (trickle ICE / ICE restart) to the ingress resource. */
@@ -556,10 +579,20 @@ export async function forwardWhipPatch(
   return { status: res.status, body: await res.text(), headers: out };
 }
 
-/** WHIP DELETE: OBS pressed Stop. Ends the stream completely. */
+/**
+ * WHIP DELETE: OBS pressed Stop, or its connection dropped (STOP_WAIT_MS). A
+ * live stream waits for a reconnect, then ends; any other session ends now.
+ */
 export async function endWhipSession(token: string): Promise<boolean> {
   const s = getSessionByToken(token);
   if (!s) return false;
+  const waits = s.state === 'live';
+  if (waits) {
+    // The media had already stopped: the ingress no longer publishes, or the relay box's files stopped.
+    const lost = s.notPublishingSince !== null || s.boxFilesMissingSince != null;
+    s.stoppedAt = Date.now();
+    s.stopWaitMs = lost ? RESTART_WAIT_MS : STOP_WAIT_MS;
+  }
   // Tell the ingress first so it closes the peer connection cleanly.
   if (s.resourceUrl) {
     await fetch(s.resourceUrl, {
@@ -567,6 +600,10 @@ export async function endWhipSession(token: string): Promise<boolean> {
       headers: s.resourceAuth ? { Authorization: s.resourceAuth } : {},
       signal: AbortSignal.timeout(5000),
     }).catch(() => { /* deleting the ingress ends it anyway */ });
+  }
+  if (waits) {
+    log.info('OBS stopped: the stream waits for a reconnect', { room: s.roomName, owner: s.owner, waitMs: s.stopWaitMs });
+    return true;
   }
   await teardown(s, 'whip_delete');
   return true;
@@ -646,6 +683,11 @@ async function checkSession(s: Session): Promise<void> {
   if (s.liveAt && now - s.liveAt >= s.capMs) {
     capCooldown.set(s.owner, now + CAP_COOLDOWN_MS);
     await teardown(s, 'cap_reached');
+    return;
+  }
+  // After OBS's DELETE only a connect for the template (a resume) keeps it.
+  if (s.stoppedAt != null) {
+    if (now - s.stoppedAt >= (s.stopWaitMs ?? STOP_WAIT_MS)) await teardown(s, 'whip_delete');
     return;
   }
   if (status === IngressState_Status.ENDPOINT_PUBLISHING) {

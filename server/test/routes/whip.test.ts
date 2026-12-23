@@ -165,11 +165,16 @@ describe('POST /whip/:owner/:slug', () => {
     expect((await connect('/whip/alice/morning-show', { auth: 'Bearer nope' })).statusCode).toBe(401);
   });
 
-  it('409s when the template is already live', async () => {
+  it('leaves a live template to startHeadlessStream (OBS may be resuming its own stream) and passes its 409 on', async () => {
     const hs = await import('../../src/lib/headlessStreams.js');
     vi.mocked(hs.isTemplateBusy).mockReturnValue(true);
-    expect((await connect('/whip/alice/morning-show')).statusCode).toBe(409);
-    expect(hs.startHeadlessStream).not.toHaveBeenCalled();
+    vi.mocked(hs.startHeadlessStream).mockResolvedValue({
+      ok: false, status: 409, error: 'already_live', message: 'This template is already live. Stop the other stream first.',
+    });
+    const res = await connect('/whip/alice/morning-show');
+    expect(res.statusCode).toBe(409);
+    expect(res.body).toBe('This template is already live. Stop the other stream first.');
+    expect(hs.startHeadlessStream).toHaveBeenCalled();
   });
 
   it('429s with Retry-After during the post-cap cooldown', async () => {

@@ -561,6 +561,15 @@ The LiveKit stream key never leaves the server: OBS talks to `/whip/s/<token>`.
 `GET /templates/:id/status` shows the state; `GET /overlay/:key` lets an OBS chat
 dock find the live room. A restart re-adopts streams whose ingress still publishes.
 
+OBS sends its DELETE both when the streamer presses Stop and when its connection
+drops, before it reconnects. So a live stream does not end at the DELETE: an OBS
+connect for the template within 10 s continues the same room (viewers, Hive post,
+recording and time cap carry on, nothing is announced again), else it ends. When
+the media had already stopped before the DELETE (a dead relay box, say: OBS
+reports that as a failed connection and does not retry), the room waits 2 minutes
+for the streamer to press Start Streaming again. A connect while the ingress
+stopped publishing (OBS gone without a DELETE) also continues the room, for 45 s.
+
 ### GPU relay (optional)
 
 With `GPU_RELAY_MODE` on, an eligible streamer's OBS stream goes through a rented
@@ -647,6 +656,9 @@ talks WHIP to `${PUBLIC_WHIP_BASE}/<owner>/<slug>`.
   about five minutes, about a minute on a home machine. A stream that starts before the box is ready, or while it
   fails, goes straight to the ingress as before and stays that way until OBS
   reconnects.
+- A box that dies mid-stream takes OBS's connection with it: OBS gives up about
+  30 s later and stops. Start Streaming again continues the same room, straight
+  to the ingress (see the DELETE rule above).
 - The studio's OBS source uses the same box. For an eligible host,
   `POST /rooms/:name/ingress { source: 'obs' }` answers with
   `${PUBLIC_WHIP_BASE}/studio/<room>/<stream key>` instead of the ingress address.

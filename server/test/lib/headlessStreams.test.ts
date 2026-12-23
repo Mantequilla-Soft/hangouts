@@ -389,6 +389,7 @@ describe('session lifecycle', () => {
     expect(announces()).toBe(1);
     expect(hs.getHeadlessStatus(t._id.toHexString())).toMatchObject({ state: 'live', room });
     expect(await hs.endWhipSession(again.sessionToken)).toBe(true);
+    await vi.advanceTimersByTimeAsync(12_500);
     expect(lk.rooms.size).toBe(0);
   });
 
@@ -418,7 +419,7 @@ describe('session lifecycle', () => {
     expect(hs.capCooldownRemaining('alice')).toBeGreaterThan(14 * 60 * 1000);
   });
 
-  it('WHIP DELETE ends everything and forwards DELETE to the ingress resource', async () => {
+  it('WHIP DELETE before go-live ends everything and forwards DELETE to the ingress resource', async () => {
     const { t, r, room } = await started();
     expect(await hs.endWhipSession(r.sessionToken)).toBe(true);
     expect(lk.rooms.size).toBe(0);
@@ -428,6 +429,88 @@ describe('session lifecycle', () => {
     expect(del?.[0]).toBe('http://127.0.0.1:8086/w/LKKEY/RES1');
     expect(await hs.endWhipSession(r.sessionToken)).toBe(false);
     expect(room).toBeTruthy();
+  });
+
+  async function liveStream(over: Partial<TemplateDoc> = {}) {
+    const st = await started(over);
+    setIngress(st.ingressId, IngressState_Status.ENDPOINT_PUBLISHING);
+    publishHost(st.room);
+    await vi.advanceTimersByTimeAsync(2600);
+    expect(hs.getHeadlessStatus(st.t._id.toHexString())).toMatchObject({ state: 'live' });
+    return st;
+  }
+  const announcesSent = () => fetchMock.mock.calls.filter(([u]) => String(u).endsWith('/api/openpods/announce')).length;
+
+  it('OBS reconnecting right after its DELETE (it sends one before every reconnect) resumes the SAME room', async () => {
+    const { t, r, room, ingressId } = await liveStream({ announce: { ...defaultTemplateFields('alice').announce, enabled: true, community: 'hive-181335' } });
+    const liveAt = meta(room).liveAt;
+    expect(announcesSent()).toBe(1);
+
+    expect(await hs.endWhipSession(r.sessionToken)).toBe(true);
+    // The old connection is closed at once, the room waits.
+    expect(fetchMock.mock.calls.some(([u, init]) => u === 'http://127.0.0.1:8086/w/LKKEY/RES1' && init?.method === 'DELETE')).toBe(true);
+    expect([...lk.rooms.keys()]).toEqual([room]);
+    // Its token is dead: no second DELETE, no PATCH.
+    expect(hs.getSessionByToken(r.sessionToken)).toBeNull();
+    expect(await hs.endWhipSession(r.sessionToken)).toBe(false);
+    expect(await hs.forwardWhipPatch(r.sessionToken, 'x', 'application/trickle-ice-sdpfrag', undefined)).toBeNull();
+
+    await vi.advanceTimersByTimeAsync(2000);
+    const again = await hs.startHeadlessStream(t, 'v=0\r\noffer2\r\n');
+    expect(again.ok).toBe(true);
+    if (!again.ok) return;
+    expect([...lk.rooms.keys()]).toEqual([room]);
+    expect(lk.ingresses.has(ingressId)).toBe(false);
+    const [newIngress] = [...lk.ingresses.keys()];
+    setIngress(newIngress, IngressState_Status.ENDPOINT_PUBLISHING);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect([...lk.rooms.keys()]).toEqual([room]);
+    expect(meta(room).liveAt).toBe(liveAt);
+    expect(announcesSent()).toBe(1);
+    expect(hs.getSessionByToken(again.sessionToken)).not.toBeNull();
+  });
+
+  it('a DELETE that no connect follows (Stop pressed) ends the stream 10 s later', async () => {
+    const { t, r, room } = await liveStream();
+    expect(await hs.endWhipSession(r.sessionToken)).toBe(true);
+    await vi.advanceTimersByTimeAsync(7_500);
+    expect([...lk.rooms.keys()]).toEqual([room]);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(lk.rooms.size).toBe(0);
+    expect(lk.ingresses.size).toBe(0);
+    expect(hs.isTemplateBusy(t._id.toHexString())).toBe(false);
+    expect(hs.getLastHeadlessEnd(t._id.toHexString())).toMatchObject({ reason: 'whip_delete' });
+  });
+
+  it('a DELETE after the media had stopped (OBS gave up on a dead relay box) keeps the room 2 minutes for a Start', async () => {
+    const { t, r, room, ingressId } = await liveStream();
+    setIngress(ingressId, IngressState_Status.ENDPOINT_COMPLETE);
+    // OBS notices ~30 s later, sends its DELETE and stops (no retry after a failed connection).
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(await hs.endWhipSession(r.sessionToken)).toBe(true);
+    // Well past the 45 s lost-signal grace: still there.
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect([...lk.rooms.keys()]).toEqual([room]);
+    // The streamer presses Start: the same room.
+    const again = await hs.startHeadlessStream(t, 'v=0\r\noffer2\r\n');
+    expect(again.ok).toBe(true);
+    expect([...lk.rooms.keys()]).toEqual([room]);
+    const [newIngress] = [...lk.ingresses.keys()];
+    setIngress(newIngress, IngressState_Status.ENDPOINT_PUBLISHING);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(hs.getHeadlessStatus(t._id.toHexString())).toMatchObject({ state: 'live', room });
+  });
+
+  it('a DELETE after the media had stopped and no Start: the stream ends 2 minutes later', async () => {
+    const { t, r, ingressId } = await liveStream();
+    setIngress(ingressId, IngressState_Status.ENDPOINT_COMPLETE);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(await hs.endWhipSession(r.sessionToken)).toBe(true);
+    await vi.advanceTimersByTimeAsync(115_000);
+    expect(lk.rooms.size).toBe(1);
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(lk.rooms.size).toBe(0);
+    expect(hs.getLastHeadlessEnd(t._id.toHexString())).toMatchObject({ reason: 'whip_delete' });
   });
 
   it('endHeadlessStreamForRoom (DELETE /rooms/:name) tears the session down', async () => {
