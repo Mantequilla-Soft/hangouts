@@ -4,8 +4,8 @@
 # started watchdog.sh (the box destroys itself once the API lets it go).
 #
 # Installs MediaMTX and ffmpeg (pinned versions, sha256-checked), builds the
-# NVENC fix for multi-GPU hosts (nvenc_onegpu.c) and relay-sender (sender/,
-# with a pinned Go), tests the GPU encoder, the all-GPU path (decode, scale,
+# NVENC fix for multi-GPU hosts (nvenc_onegpu.c), relay-sender (sender/) and
+# MediaMTX with room for resent packets (both with a pinned Go), tests the GPU encoder, the all-GPU path (decode, scale,
 # encode without leaving the GPU), how many encodes the GPU runs at once and
 # the several-quality path, starts MediaMTX and tells the API the box is ready.
 #
@@ -23,10 +23,14 @@ log "relay setup for node ${RELAY_NODE_ID:-?}"
 
 MTX_URL=https://github.com/bluenviron/mediamtx/releases/download/v1.22.1/mediamtx_v1.22.1_linux_amd64.tar.gz
 MTX_SHA256=654fefeaefacec7af6b439ab918cddef24189111a50a6df23ee29aa0c0c31d13
+# The same version's source, for build_mtx below.
+MTX_SRC_URL=https://github.com/bluenviron/mediamtx/archive/refs/tags/v1.22.1.tar.gz
+MTX_SRC_SHA256=c153694cf5c5474cb4db741e7cd57e4d2d0f297d5381b5e2eeff45b4516eef9d
 # A month-end BtbN build: those are kept, the daily ones are deleted after a while.
 FFMPEG_URL=https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-gpl-8.1.tar.xz
 FFMPEG_SHA256=3bd3f0fbc19de29dc1ab395ca8539cd4f202d6a95be6a7ff7a8e2ddb966f92da
-# Builds relay-sender (sender/main.go); its modules are pinned by sender/go.sum.
+# Builds relay-sender (sender/main.go; its modules are pinned by sender/go.sum)
+# and MediaMTX (pinned by its own go.sum).
 GO_URL=https://go.dev/dl/go1.27.5.linux-amd64.tar.gz
 GO_SHA256=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
 
@@ -78,26 +82,67 @@ for f in nvenc_onegpu.c transcode.sh; do
 done
 chmod 755 $R/transcode.sh
 
+# Two Go programs, built in the background (Go, the modules and the builds take
+# about a minute) while the GPU is tested; from the volume when it has this
+# version.
+#
 # relay-sender: sends the qualities as one simulcast WebRTC stream and
-# uploads the HLS files. Built in the background (Go, its modules and the
-# build take about a minute) while the GPU is tested; from the volume when it
-# has this version. Without it every stream gets one quality, as before.
+# uploads the HLS files. Without it every stream gets one quality, as before.
+#
+# MediaMTX with room for resent packets. The release keeps 64 packets of video
+# while it waits for one that OBS sends again, about 0.1 s at 6 Mbit/s, and its
+# SRTP layer refuses packets that are more than 64 behind (the replay window).
+# Asking takes up to 0.1 s and the answer a round trip, so a resend came too
+# late nearly every time and one lost packet broke the picture until the next
+# keyframe (vertical bars, smearing). Here both hold more than the 512 packets
+# OBS keeps for resending, about 0.8 s; only a gap in the stream waits that
+# long. Without it the release runs, as before.
 mkdir -p $R/sender
 SENDER_OK=1
 for f in main.go go.mod go.sum; do
   curl -fsS --max-time 30 "$RELAY_PUBLIC_BASE/gpu-relay/node/sender-$f" -o "$R/sender/$f" || { log "fetch of sender/$f failed"; SENDER_OK=0; }
 done
 SENDER_KEY="relaysender-$(cat $R/sender/main.go $R/sender/go.mod $R/sender/go.sum 2>/dev/null | sha256sum | cut -c1-16)-$(echo $GO_SHA256 | cut -c1-8)"
-build_sender() {
-  if from_cache "$SENDER_KEY" $R/relay-sender; then echo cached > $R/sender.how; return 0; fi
-  fetch "$GO_URL" "$GO_SHA256" $R/go.tgz && tar xzf $R/go.tgz -C $R && rm -f $R/go.tgz || return 1
-  ( cd $R/sender && CGO_ENABLED=0 GOTOOLCHAIN=local GOPATH=$R/gopath GOCACHE=$R/gocache \
-      $R/go/bin/go build -trimpath -ldflags='-s -w' -o $R/relay-sender . ) > $R/sender-build.log 2>&1 || return 1
-  rm -rf $R/go $R/gopath $R/gocache
-  echo built > $R/sender.how
+MTX_KEY="mediamtxresend-$(echo $MTX_SRC_SHA256 | cut -c1-16)-$(echo $GO_SHA256 | cut -c1-8)-1"
+go_build() { # dir output
+  ( cd "$1" && CGO_ENABLED=0 GOTOOLCHAIN=local GOPATH=$R/gopath GOCACHE=$R/gocache \
+      $R/go/bin/go build -trimpath -ldflags='-s -w' -o "$2" . )
 }
-SENDER_PID=''
-if [ "$SENDER_OK" = 1 ]; then build_sender & SENDER_PID=$!; fi
+build_sender() {
+  go_build $R/sender $R/relay-sender > $R/sender-build.log 2>&1 && echo built > $R/sender.how
+}
+build_mtx() {
+  local s=$R/mtx-src w
+  w=$s/internal/protocols/webrtc
+  fetch "$MTX_SRC_URL" "$MTX_SRC_SHA256" $R/mtx-src.tgz && mkdir -p $s \
+    && tar xzf $R/mtx-src.tgz -C $s --strip-components=1 && rm -f $R/mtx-src.tgz || return 1
+  # What its "go generate" makes: the version, and a script for HLS (off here).
+  echo v1.22.1 > $s/internal/core/VERSION
+  : > $s/internal/servers/hls/hls.min.js
+  sed -i 's/^\t\t\treturn 0$/\t\t\treturn 512/' $w/inbound_track.go
+  sed -i 's/^\(\tsettingsEngine\)\.SetIncludeLoopbackCandidate(true)$/&\n\1.SetSRTPReplayProtectionWindow(1024)/' $w/peer_connection.go
+  [ "$(grep -c '^			return 512$' $w/inbound_track.go)" = 1 ] && [ "$(grep -c 'SetSRTPReplayProtectionWindow(1024)' $w/peer_connection.go)" = 1 ] || return 1
+  go_build $s $R/mediamtx-resend > $R/mtx-build.log 2>&1 && $R/mediamtx-resend --version >/dev/null && echo built > $R/mtx.how
+}
+build_tools() {
+  local sender=$SENDER_OK mtx=1
+  if [ $sender = 1 ] && from_cache "$SENDER_KEY" $R/relay-sender; then echo cached > $R/sender.how; sender=0; fi
+  if from_cache "$MTX_KEY" $R/mediamtx-resend; then echo cached > $R/mtx.how; mtx=0; fi
+  [ $sender = 0 ] && [ $mtx = 0 ] && return 0
+  if fetch "$GO_URL" "$GO_SHA256" $R/go.tgz && tar xzf $R/go.tgz -C $R; then
+    if [ $sender = 1 ]; then build_sender; fi
+    # A slow box starts with the release rather than late (the API gives up
+    # after GPU_RELAY_BOOT_TIMEOUT_MIN).
+    if [ $mtx = 1 ]; then
+      export R MTX_SRC_URL MTX_SRC_SHA256
+      export -f log fetch go_build build_mtx
+      timeout 150 bash -c build_mtx || rm -f $R/mtx.how
+    fi
+  fi
+  rm -rf $R/go.tgz $R/go $R/gopath $R/gocache $R/mtx-src $R/mtx-src.tgz
+}
+rm -f $R/sender.how $R/mtx.how
+build_tools & TOOLS_PID=$!
 # The NVENC fix, built once per version of its source (gcc only when needed).
 SHIM_KEY="nvencfix-$OS-$(sha256sum $R/nvenc_onegpu.c | cut -c1-16).so"
 if ! from_cache "$SHIM_KEY" $R/libnvenc_onegpu.so; then
@@ -183,13 +228,19 @@ umask 077
 # yet); else one.
 QUALITIES=2
 LAYERS=1
-if [ -n "$SENDER_PID" ]; then
-  if wait "$SENDER_PID"; then
-    [ "$(cat $R/sender.how 2>/dev/null)" = built ] && to_cache $R/relay-sender "$SENDER_KEY"
-  else
-    log "relay-sender did not build: $(tail -c 300 $R/sender-build.log 2>/dev/null | tr -c '[:alnum:] .,:_()/=-' ' ')"
-  fi
-fi
+wait "$TOOLS_PID"
+case "$(cat $R/sender.how 2>/dev/null)" in
+  built) to_cache $R/relay-sender "$SENDER_KEY" ;;
+  cached) ;;
+  *) rm -f $R/relay-sender; log "no relay-sender: $(tail -c 300 $R/sender-build.log 2>/dev/null | tr -c '[:alnum:] .,:_()/=-' ' ')" ;;
+esac
+MTX=$R/mediamtx
+case "$(cat $R/mtx.how 2>/dev/null)" in
+  built) to_cache $R/mediamtx-resend "$MTX_KEY"; MTX=$R/mediamtx-resend ;;
+  cached) MTX=$R/mediamtx-resend ;;
+  *) NOTE="${NOTE:+$NOTE, }MediaMTX without the resend fix"
+     log "MediaMTX without the resend fix: $(tail -c 300 $R/mtx-build.log 2>/dev/null | tr -c '[:alnum:] .,:_()/=-' ' ')" ;;
+esac
 if [ -x $R/relay-sender ] && [ "$ENCODER" = nvenc ] && [ "$SESSIONS" -ge $QUALITIES ] && [ -s $R/zc-test.mp4 ] \
   && MTX_PATH=s-probe RELAY_LAYERS=$QUALITIES TRANSCODE_PROBE=$R/zc-test.mp4 $R/transcode.sh; then
   LAYERS=$QUALITIES
@@ -248,7 +299,7 @@ EOF
 umask 022
 
 # MediaMTX, restarted if it ever exits.
-nohup setsid bash -c "while true; do $R/mediamtx $R/mediamtx.yml >> $R/mediamtx.log 2>&1; sleep 2; done" >/dev/null 2>&1 &
+nohup setsid bash -c "while true; do $MTX $R/mediamtx.yml >> $R/mediamtx.log 2>&1; sleep 2; done" >/dev/null 2>&1 &
 for i in $(seq 1 30); do
   curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$HTTP_PORT/" && break
   sleep 1

@@ -249,6 +249,8 @@ describe('vast\'s onstart on a home machine', () => {
 
 describe('the box\'s setup on a home machine', () => {
   const BOOTSTRAP = fileURLToPath(new URL('../../gpu-relay-node/bootstrap.sh', import.meta.url));
+  // The volume's name for MediaMTX with room for resent packets.
+  const resendKey = (src: string) => `mediamtxresend-${/^MTX_SRC_SHA256=(\w{16})/m.exec(src)![1]}-${/^GO_SHA256=(\w{8})/m.exec(src)![1]}-1`;
 
   afterEach(() => {
     // MediaMTX's restart loop runs in its own session.
@@ -267,7 +269,8 @@ describe('the box\'s setup on a home machine', () => {
     mkdirSync(cache);
     mkdirSync(join(dir, 'bin'));
     mkdirSync(join(dir, 'usrbin'));
-    writeFileSync(join(cache, `mediamtx-${mtx}`), '#!/bin/sh\nexit 0\n');
+    writeFileSync(join(cache, `mediamtx-${mtx}`), `#!/bin/sh\necho release >> ${dir}/mtx-ran\nexit 0\n`);
+    writeFileSync(join(cache, resendKey(src)), `#!/bin/sh\necho resend >> ${dir}/mtx-ran\nexit 0\n`);
     writeFileSync(join(cache, `ffmpeg-${ff}`), `#!/bin/sh\necho "ffmpeg $*" >> ${dir}/calls\nexit 0\n`);
     writeFileSync(join(cache, `nvencfix-${OS_NAME}-${shim}.so`), 'not really a library');
     for (const tool of ['gcc', 'apt-get', 'dpkg', 'nvidia-smi']) {
@@ -294,6 +297,43 @@ describe('the box\'s setup on a home machine', () => {
     expect(readFileSync(join(dir, 'opt', 'env'), 'utf8')).toContain('RELAY_ZEROCOPY=1');
     expect(readFileSync(join(dir, 'opt', 'env'), 'utf8')).toContain('RELAY_LAYERS=1');
     expect(seen.some((s) => s.url.includes('github'))).toBe(false);
+    // The one with room for resent packets runs, not the release.
+    expect(JSON.parse(ready!.body).note).toBe('');
+    expect(new Set(readFileSync(join(dir, 'mtx-ran'), 'utf8').trim().split('\n'))).toEqual(new Set(['resend']));
+  }, 20_000);
+
+  it('no Go to be had: the MediaMTX release runs, one quality, and the API is told', async () => {
+    const src = readFileSync(BOOTSTRAP, 'utf8');
+    served['nvenc_onegpu.c'] = '/* shim */\n';
+    served['transcode.sh'] = '#!/bin/bash\n';
+    served['sender-main.go'] = 'package main\n';
+    served['sender-go.mod'] = 'module relay-sender\n';
+    served['sender-go.sum'] = '';
+    served.ready = '{"ok":true}';
+    const shim = createHash('sha256').update(served['nvenc_onegpu.c']).digest('hex').slice(0, 16);
+    const cache = join(dir, 'cache');
+    for (const d of [cache, join(dir, 'bin'), join(dir, 'usrbin')]) mkdirSync(d);
+    writeFileSync(join(cache, `mediamtx-${/^MTX_SHA256=(\w+)/m.exec(src)![1]}`), `#!/bin/sh\necho release >> ${dir}/mtx-ran\nexit 0\n`);
+    writeFileSync(join(cache, `ffmpeg-${/^FFMPEG_SHA256=(\w+)/m.exec(src)![1]}`), '#!/bin/sh\nexit 0\n');
+    writeFileSync(join(cache, `nvencfix-${OS_NAME}-${shim}.so`), 'not really a library');
+    // The outside world is unreachable, our API is not; no waiting between tries.
+    const curl = execSync('command -v curl', { encoding: 'utf8' }).trim();
+    writeFileSync(join(dir, 'bin', 'curl'), `#!/bin/bash\ncase "$*" in *https://*) echo "curl $*" >> ${dir}/calls; exit 6;; esac\nexec ${curl} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(dir, 'bin', 'sleep'), '#!/bin/sh\nexec /bin/sleep 0.1\n', { mode: 0o755 });
+    writeFileSync(join(dir, 'bin', 'nvidia-smi'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const k = run(BOOTSTRAP, {
+      ...env({
+        RELAY_CACHE_DIR: cache, RELAY_DIR: join(dir, 'opt'), RELAY_BIN_DIR: join(dir, 'usrbin'),
+        RELAY_PUB_USER: 'obsabc', RELAY_PUB_PASS: 'pw', RELAY_VIDEO_KBPS: '6000',
+        PUBLIC_IPADDR: '198.51.100.7', VAST_TCP_PORT_70001: new URL(base).port, VAST_UDP_PORT_70000: '70000',
+      }),
+      PATH: `${dir}/usrbin:${dir}/bin:${process.env.PATH}`,
+    });
+    await new Promise((resolve) => k.on('exit', resolve));
+    const ready = seen.find((s) => s.url === '/gpu-relay/node/ready');
+    expect(JSON.parse(ready!.body)).toMatchObject({ encoder: 'nvenc', layers: 1, note: 'MediaMTX without the resend fix' });
+    expect(new Set(readFileSync(join(dir, 'mtx-ran'), 'utf8').trim().split('\n'))).toEqual(new Set(['release']));
+    expect(readFileSync(join(dir, 'calls'), 'utf8')).toMatch(/go\.dev\/dl/);
   }, 20_000);
 
   it('two qualities: the sender from the volume (no Go download), the real transcode passes its test, and says so', async () => {
@@ -312,7 +352,8 @@ describe('the box\'s setup on a home machine', () => {
     const senderKey = `relaysender-${createHash('sha256').update(served['sender-main.go'] + served['sender-go.mod'] + served['sender-go.sum']).digest('hex').slice(0, 16)}-${go.slice(0, 8)}`;
     const cache = join(dir, 'cache');
     for (const d of [cache, join(dir, 'bin'), join(dir, 'usrbin')]) mkdirSync(d);
-    writeFileSync(join(cache, `mediamtx-${mtx}`), '#!/bin/sh\nexit 0\n');
+    writeFileSync(join(cache, `mediamtx-${mtx}`), `#!/bin/sh\necho release >> ${dir}/mtx-ran\nexit 0\n`);
+    writeFileSync(join(cache, resendKey(src)), `#!/bin/sh\necho resend >> ${dir}/mtx-ran\nexit 0\n`);
     // An ffmpeg that writes the file it is asked for (the test clip).
     writeFileSync(join(cache, `ffmpeg-${ff}`), `#!/bin/bash\necho "ffmpeg $*" >> ${dir}/calls\nlast="\${@: -1}"\ncase "$last" in *.mp4) echo clip > "$last";; esac\nexit 0\n`);
     writeFileSync(join(cache, `nvencfix-${OS_NAME}-${shim}.so`), 'not really a library');
