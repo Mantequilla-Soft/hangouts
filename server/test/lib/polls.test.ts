@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  PollError, activePoll, cancelPoll, createPoll, endPoll, listRoomPolls,
+  PollError, SETTLE_RETRY_MS, SETTLE_WAIT_MS, WAITING_SHOWN_MS, activePoll, cancelPoll, createPoll, endPoll, listRoomPolls,
   memoryPollArchive, onPollChange, reportPredictions, resetPolls, resolvePrediction, setPollStores,
   stake, sweepPolls, toView, vote,
 } from '../../src/lib/polls.js';
@@ -210,6 +210,117 @@ describe('predictions', () => {
     createPoll('room2', 'other', { kind: 'poll', question: 'Q?', options: ['a', 'b'], durationSec: 60 }, null);
     expect(await reportPredictions()).toBe(true);
     expect(checker.callsTo('POST /points/internal/polls-live')[0].body).toEqual({ polls: [p.id] });
+  });
+});
+
+describe('stakes that wait for their points', () => {
+  const settles = () => checker.callsTo('POST /points/internal/settle').map((c) => c.body);
+  let status: string;
+  beforeEach(() => {
+    vi.useFakeTimers();
+    status = 'sent';
+    checker.on('POST /points/internal/spend', () => ({ status: 202, body: { pending: true, spendId: 'sp-1' } }));
+    checker.on('GET /points/internal/spends/:id', () => ({ body: { status } }));
+  });
+
+  it('show in the pot as waiting, then count once', async () => {
+    const p = prediction();
+    await stake('room1', p.id, 'fan', 0, 100);
+    expect(toView(p).pot).toBe(0);
+    await vi.advanceTimersByTimeAsync(WAITING_SHOWN_MS);
+    expect(toView(p)).toMatchObject({ pot: 100, waiting: 100, total: 1 });
+    status = 'ok';
+    await followSpends();
+    expect(toView(p)).toMatchObject({ pot: 100, total: 1 });
+    expect(toView(p).waiting).toBeUndefined();
+    expect(p.stakes.get('fan')).toEqual({ option: 0, amount: 100 });
+  });
+
+  it('leave the pot again when the points never came', async () => {
+    const p = prediction();
+    await stake('room1', p.id, 'fan', 0, 100);
+    await vi.advanceTimersByTimeAsync(WAITING_SHOWN_MS);
+    status = 'failed';
+    await followSpends();
+    expect(toView(p).pot).toBe(0);
+    expect(p.waiting.size).toBe(0);
+  });
+
+  it('a refused stake never shows', async () => {
+    checker.on('POST /points/internal/spend', () => ({ status: 400, body: { message: 'Too few.', code: 'insufficient' } }));
+    const p = prediction();
+    changes.length = 0;
+    await expect(stake('room1', p.id, 'fan', 0, 9999)).rejects.toBeInstanceOf(PointsSpendError);
+    await vi.advanceTimersByTimeAsync(WAITING_SHOWN_MS);
+    expect(toView(p).pot).toBe(0);
+    expect(changes).toEqual([]);
+  });
+
+  it('count for the one outcome per viewer', async () => {
+    const p = prediction();
+    await stake('room1', p.id, 'fan', 0, 100);
+    await rejects(() => stake('room1', p.id, 'fan', 1, 5), 409);
+  });
+
+  it('hold the result until they are in: settled after the checker knows the stake as completed', async () => {
+    const p = prediction();
+    await stake('room1', p.id, 'fan', 0, 5);
+    await resolvePrediction('room1', p.id, 0);
+    expect(toView(p)).toMatchObject({ status: 'locked', settling: 0 });
+    expect(settles()).toEqual([]);
+    await rejects(() => stake('room1', p.id, 'late', 0, 5), 409);
+    await rejects(() => resolvePrediction('room1', p.id, 1), 409);
+    expect(await resolvePrediction('room1', p.id, 0)).toBe(p);
+    // The stream ends right after: the result still stands.
+    sweepPolls(new Set());
+    status = 'ok';
+    await followSpends();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settles()).toEqual([{ poll: p.id, winner: 0 }]);
+    const order = checker.calls.map((c) => c.path).filter((x) => /complete|settle/.test(x));
+    expect(order).toEqual(['/points/internal/complete', '/points/internal/settle']);
+    expect((await listRoomPolls('room1'))[0]).toMatchObject({ status: 'resolved', winner: 0, pot: 5 });
+    expect(checker.callsTo('POST /points/internal/refund')).toHaveLength(0);
+  });
+
+  it('a stake that never confirms does not hold the result for good, and comes back later', async () => {
+    const p = prediction();
+    await stake('room1', p.id, 'fan', 0, 5);
+    await resolvePrediction('room1', p.id, 1);
+    await vi.advanceTimersByTimeAsync(SETTLE_WAIT_MS);
+    expect(p.status).toBe('resolved');
+    expect(toView(p).pot).toBe(0);
+    status = 'ok';
+    await followSpends();
+    expect(checker.callsTo('POST /points/internal/refund')).toHaveLength(1);
+  });
+
+  it('a held result the checker cannot pay is tried again', async () => {
+    const p = prediction();
+    await stake('room1', p.id, 'fan', 0, 5);
+    await resolvePrediction('room1', p.id, 0);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let bad = true;
+    checker.on('POST /points/internal/settle', () => (bad ? { status: 500, body: {} } : { body: { payouts: { fan: 5 } } }));
+    status = 'ok';
+    await followSpends();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(p.status).toBe('locked');
+    bad = false;
+    await vi.advanceTimersByTimeAsync(SETTLE_RETRY_MS);
+    expect(p.status).toBe('resolved');
+    warn.mockRestore();
+  });
+
+  it('the host can still cancel while a result is held', async () => {
+    const p = prediction();
+    await stake('room1', p.id, 'fan', 0, 5);
+    await resolvePrediction('room1', p.id, 0);
+    await cancelPoll('room1', p.id);
+    expect(p.status).toBe('cancelled');
+    status = 'ok';
+    await followSpends();
+    expect(checker.callsTo('POST /points/internal/refund')).toHaveLength(1);
   });
 });
 
