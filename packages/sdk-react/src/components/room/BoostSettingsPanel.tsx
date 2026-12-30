@@ -302,7 +302,7 @@ export function BoostSettingsPanel({ roomName, currentConfig, onClose, onSaved, 
               </label>
               <span className="hh-boost-settings__hint">{SL.readAloudHint}</span>
               {readAloudLocal && <span className="hh-boost-settings__hint" role="status">{SL.readAloudLocalOnly}</span>}
-              <span className="hh-boost-settings__hint">They play on this device, not in the stream.</span>
+              <span className="hh-boost-settings__hint">Boost sounds and boosts read aloud play on this device, not in the stream.</span>
               {(sound || tts) && (
                 <button type="button" className="hh-btn hh-btn--secondary hh-btn--small hh-boost-settings__try" onClick={tryAlert}>
                   Try it

@@ -11,6 +11,8 @@ export interface ReadAloudOptions {
   speechTemplate?: string;
   /** BCP-47 language for the voice; the browser's default otherwise. */
   speechLang?: string;
+  /** 0 to 1, e.g. the viewer's level for the stream (default 1). */
+  volume?: number;
   /** Show them, never speak. */
   muted?: boolean;
   /** How long one stays in the returned list (default 20 s). */
@@ -25,8 +27,9 @@ const spoken = new Set<string>();
  * Read-aloud messages a viewer bought in the points shop, from the `boost`
  * topic (server only, lib/dataTrust.ts). Each new one is spoken with the
  * boost voice unless the host switched these off (planReadAloud); a browser
- * without a voice plays the boost sound instead. It stays in the returned list for a few seconds so
- * the studio can show it.
+ * without a voice plays the boost sound instead. For the viewers' page as much
+ * as for the host: what the host's device speaks is not in the stream. It
+ * stays in the returned list for a few seconds, to be shown.
  */
 export function useReadAloud(
   settings: { readAloud?: boolean },
@@ -47,8 +50,9 @@ export function useReadAloud(
     spoken.add(event.id);
     const o = optionsRef.current;
     if (!o.muted && planReadAloud(event, settingsRef.current)) {
-      if (!hasVoice()) playBoostChime('boost', 1);
-      speakBoost(fillLabel(o.speechTemplate ?? DEFAULT_SHOP_LABELS.readAloudSpeech, { name: event.sender, message: event.message }), o.speechLang);
+      const volume = o.volume ?? 1;
+      if (!hasVoice()) playBoostChime('boost', 1, 0.18 * volume);
+      speakBoost(fillLabel(o.speechTemplate ?? DEFAULT_SHOP_LABELS.readAloudSpeech, { name: event.sender, message: event.message }), o.speechLang, volume);
     }
     setRecent((l) => [...l.filter((e) => e.id !== event.id), event].slice(-3));
   });

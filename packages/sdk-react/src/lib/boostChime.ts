@@ -91,7 +91,7 @@ export function hasVoice(): boolean {
  * Read a boost aloud with the browser's speech synthesis. Queued after
  * anything already being read, so two boosts in a row are both heard.
  */
-export function speakBoost(text: string, lang?: string): void {
+export function speakBoost(text: string, lang?: string, volume = 1): void {
   if (typeof window === 'undefined' || !text) return;
   const synth = window.speechSynthesis;
   const Utterance = (window as unknown as { SpeechSynthesisUtterance?: typeof SpeechSynthesisUtterance }).SpeechSynthesisUtterance;
@@ -100,7 +100,7 @@ export function speakBoost(text: string, lang?: string): void {
     const u = new Utterance(text);
     if (lang) u.lang = lang;
     u.rate = 1;
-    u.volume = 1;
+    u.volume = Math.min(1, Math.max(0, volume));
     synth.speak(u);
   } catch {
     /* speech unavailable */
