@@ -171,10 +171,11 @@ Every poll change is broadcast on the `poll` data topic, at most about once a se
 | `POST /rooms/:name/polls/:id/vote` | session+ban, 20/min | `{ option* }` | `{ poll, myVote }`; 403 `code: 'members_only'` on a members-only poll for a non-member. |
 | `POST /rooms/:name/polls/:id/stake` | session+ban, 20/min | `{ option*, amount* }` | `{ poll, myStake, balance }`; 403 `code: 'members_only'` as for votes. |
 | `POST /rooms/:name/polls/:id/end` | session+ban, host, 30/min | | `{ poll }` |
-| `POST /rooms/:name/polls/:id/resolve` | session+ban, host, 30/min | `{ winner*: 0\|1 }` | `{ poll }` (prediction only). |
+| `POST /rooms/:name/polls/:id/resolve` | session+ban, host, 30/min | `{ winner*: 0\|1 }` | `{ poll }` (prediction only). While stakes still wait to be confirmed the result is held: `status: 'locked'` with `settling`, paid out once they are in (at most 5 minutes). 409 when a different result was given already. |
 | `POST /rooms/:name/polls/:id/cancel` | session+ban, host, 30/min | | `{ poll }` |
 
-`poll` is a `PollView`: `{ id, room, host, kind, question, options: [{ label, votes, points? }], total, pot?, status: 'open'|'locked'|'closed'|'resolved'|'cancelled', createdAt, endsAt, endedAt?, offset, winner? }`.
+`poll` is a `PollView`: `{ id, room, host, kind, question, options: [{ label, votes, points? }], total, pot?, waiting?, settling?, status: 'open'|'locked'|'closed'|'resolved'|'cancelled', createdAt, endsAt, endedAt?, offset, winner? }`.
+`points` and `pot` include stakes whose points are not confirmed yet; `waiting` says how many that are. `settling` is the outcome the host gave while they are.
 
 ## Points shop
 

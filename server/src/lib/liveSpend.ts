@@ -19,6 +19,9 @@ import { PointsSpendError, completeSpend, refundSpend, spendPoints, spendState, 
  *   effect fails      refund, and the caller hears "... Your points are back."
  *                     with the effect's status.
  *
+ *   over              an effect may also ask to hear when a pending spend is
+ *                     over, played or not (a prediction holds its payout for it).
+ *
  * Effects are registered by kind (lib/boostListener.ts, lib/polls.ts) and get
  * a plain payload, so a waiting spend survives a restart.
  */
@@ -30,9 +33,21 @@ export class LiveEffectError extends Error {
   constructor(message: string, public status = 409, public code = 'failed') { super(message); }
 }
 
+/** A pending spend is over: its effect played and the checker was told, or it
+ *  failed or was given up. */
+export type LiveOver = (payload: Record<string, unknown>) => void;
+
 const effects = new Map<string, LiveEffect>();
+const overs = new Map<string, LiveOver>();
 /** What a paid spend of this kind does in the room. Throw LiveEffectError to refund. */
-export function registerLiveEffect(kind: string, fn: LiveEffect): void { effects.set(kind, fn); }
+export function registerLiveEffect(kind: string, fn: LiveEffect, over?: LiveOver): void {
+  effects.set(kind, fn);
+  if (over) overs.set(kind, over); else overs.delete(kind);
+}
+function isOver(w: WaitingSpend): void {
+  try { overs.get(w.effect)?.(w.payload); }
+  catch (err) { console.warn('[LiveSpend] over handler failed:', err instanceof Error ? err.message : err); }
+}
 
 export type LiveSpendResult<T> =
   | { state: 'done'; spendId: string; balance: number | null; result: T }
@@ -168,7 +183,7 @@ export async function followSpends(now = Date.now()): Promise<void> {
   for (const w of list) {
     waitingIds.add(w.spendId);
     const drop = async () => { waitingIds.delete(w.spendId); await waiting.remove(w.spendId).catch(() => undefined); };
-    if (now - w.since > FOLLOW_MAX_MS) { await drop(); continue; }
+    if (now - w.since > FOLLOW_MAX_MS) { await drop(); isOver(w); continue; }
     let s;
     try { s = await spendState(w.spendId, w.user); } catch { continue; }
     if (!s) continue;
@@ -177,8 +192,10 @@ export async function followSpends(now = Date.now()): Promise<void> {
       await drop();
       // Completed already (the effect played before a restart): not twice.
       if (!s.completed) await finish(w.spendId, w.user, w.amount, w.effect, w.payload).catch(() => undefined);
+      isOver(w);
     } else if (s.status === 'failed' || s.status === 'refunded' || s.status === 'unknown') {
       await drop();
+      isOver(w);
     }
   }
   for (const [id, r] of results) if (now - r.at > RESULT_KEEP_MS) results.delete(id);
