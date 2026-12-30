@@ -79,10 +79,19 @@ export function playBoostChime(kind: 'boost' | 'goal', level = 0, volume = 0.18)
 }
 
 /**
+ * Does this browser have a voice? Some (an OBS dock on some systems) offer the
+ * speech API without one, and then speak nothing without saying so. Browsers
+ * that load their voices late answer false the first time.
+ */
+export function hasVoice(): boolean {
+  try { return typeof window !== 'undefined' && (window.speechSynthesis?.getVoices().length ?? 0) > 0; } catch { return false; }
+}
+
+/**
  * Read a boost aloud with the browser's speech synthesis. Queued after
  * anything already being read, so two boosts in a row are both heard.
  */
-export function speakBoost(text: string, lang?: string): void {
+export function speakBoost(text: string, lang?: string, volume = 1): void {
   if (typeof window === 'undefined' || !text) return;
   const synth = window.speechSynthesis;
   const Utterance = (window as unknown as { SpeechSynthesisUtterance?: typeof SpeechSynthesisUtterance }).SpeechSynthesisUtterance;
@@ -91,7 +100,7 @@ export function speakBoost(text: string, lang?: string): void {
     const u = new Utterance(text);
     if (lang) u.lang = lang;
     u.rate = 1;
-    u.volume = 1;
+    u.volume = Math.min(1, Math.max(0, volume));
     synth.speak(u);
   } catch {
     /* speech unavailable */

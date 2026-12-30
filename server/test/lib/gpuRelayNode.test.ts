@@ -433,7 +433,7 @@ describe('the box\'s transcode (one per stream)', () => {
      */
     function ladder(over: Record<string, string> = {}, ff?: string, body = 'while true; do sleep 0.1; done') {
       const failOnceSenderIsUp = [
-        `p=$(grep -o 'rtp://127.0.0.1:[0-9]*' <<<"$*" | head -1 | cut -d: -f3)`,
+        `p=$(grep -o 'udp://127.0.0.1:[0-9]*' <<<"$*" | head -1 | cut -d: -f3)`,
         `if [ -n "$p" ] && [ -z "$TRANSCODE_PROBE" ]; then for i in $(seq 100); do grep -qs "127.0.0.1:$p" ${dir}/sender-args && break; sleep 0.02; done; fi`,
         'exit 1',
       ].join('\n');
@@ -454,7 +454,7 @@ describe('the box\'s transcode (one per stream)', () => {
       expect(ff).not.toContain('v:2');
       expect(ff).toContain('-af aresample=async=1 -c:a:0 libopus -c:a:1 aac -c:a:2 aac -b:a 128k');
       expect(ff).toContain('-f tee');
-      expect(ff).toContain("[f=rtp:select=\\'v:0\\':rtpflags=skip_rtcp]rtp://127.0.0.1:30000?pkt_size=1150|[f=rtp:select=\\'v:1\\':rtpflags=skip_rtcp]rtp://127.0.0.1:30001?pkt_size=1150|[f=rtp:select=\\'a:0\\':rtpflags=skip_rtcp]rtp://127.0.0.1:30002?pkt_size=1150");
+      expect(ff).toContain("[f=rtp:select=\\'v:0\\':rtpflags=skip_rtcp]udp://127.0.0.1:30000?pkt_size=1150&bitrate=40000000&burst_bits=400000|[f=rtp:select=\\'v:1\\':rtpflags=skip_rtcp]udp://127.0.0.1:30001?pkt_size=1150&bitrate=40000000&burst_bits=400000|[f=rtp:select=\\'a:0\\':rtpflags=skip_rtcp]rtp://127.0.0.1:30002?pkt_size=1150");
       expect(ff).toContain("[f=hls:select=\\'v:0,v:1,a:1,a:2\\':onfail=ignore");
       expect(ff).toContain("var_stream_map=\\'v:0,a:0 v:1,a:1\\'");
       expect(ff).toMatch(new RegExp(`master_pl_name=master\\.m3u8:hls_segment_filename=${dir}/relay/hls-${RID}/[0-9a-f]{8}_%v_%05d\\.ts`));

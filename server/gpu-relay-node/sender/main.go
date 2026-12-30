@@ -37,6 +37,7 @@ import (
 	"time"
 
 	"github.com/pion/interceptor"
+	"github.com/pion/interceptor/pkg/nack"
 	"github.com/pion/rtp"
 	"github.com/pion/sdp/v3"
 	"github.com/pion/webrtc/v4"
@@ -121,10 +122,13 @@ func newAPI() (*webrtc.API, error) {
 		return nil, err
 	}
 	ir := &interceptor.Registry{}
-	// NACK: resend what the ingress missed. Sender reports: audio/video sync.
-	if err := webrtc.ConfigureNack(m, ir); err != nil {
+	// NACK: resend what the ingress missed, from the last few seconds of the
+	// best quality. Sender reports: audio/video sync.
+	resend, err := nack.NewResponderInterceptor(nack.ResponderSize(resendPackets))
+	if err != nil {
 		return nil, err
 	}
+	ir.Add(resend)
 	if err := webrtc.ConfigureRTCPReports(ir); err != nil {
 		return nil, err
 	}
@@ -277,10 +281,14 @@ func send(ctx context.Context, whipURL, token string, videoAddrs []string, audio
 	}
 }
 
+// Packets kept for resending, per quality (a power of two): about 6 s of 1080p.
+const resendPackets = 4096
+
 // forward reads ffmpeg's RTP for one track and writes it into the track,
 // which gives it the connection's ssrc and payload type.
 func forward(in input, tag func(*rtp.Header)) error {
 	buf := make([]byte, 1600)
+	var lost lossCounter
 	for {
 		n, _, err := in.conn.ReadFromUDP(buf)
 		if err != nil {
@@ -290,12 +298,38 @@ func forward(in input, tag func(*rtp.Header)) error {
 		if err := p.Unmarshal(buf[:n]); err != nil {
 			continue
 		}
+		lost.see(in.rid, p.SequenceNumber)
 		if tag != nil {
 			tag(&p.Header)
 		}
 		if err := in.track.WriteRTP(&p); err != nil && !errors.Is(err, io.ErrClosedPipe) {
 			return err
 		}
+	}
+}
+
+// lossCounter notices packets from ffmpeg that did not fit the socket's buffer
+// (the kernel's limit holds some 180 of them; transcode.sh has ffmpeg spread
+// big frames out for that reason). Such a packet was never sent, so the
+// ingress can't get it by asking again: the box's log must say so.
+type lossCounter struct {
+	started bool
+	last    uint16
+	lost    int
+	logged  time.Time
+}
+
+func (c *lossCounter) see(rid string, seq uint16) {
+	gap := int16(seq - c.last)
+	if c.started && gap > 1 {
+		c.lost += int(gap) - 1
+	}
+	if !c.started || gap > 0 {
+		c.started, c.last = true, seq
+	}
+	if c.lost > 0 && time.Since(c.logged) > 10*time.Second {
+		log.Printf("quality %q: %d packets from ffmpeg were lost on the way in", rid, c.lost)
+		c.lost, c.logged = 0, time.Now()
 	}
 }
 

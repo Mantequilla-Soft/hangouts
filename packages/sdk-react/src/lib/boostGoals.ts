@@ -35,7 +35,7 @@ export interface BoostAlertSettings {
   sound?: boolean;
   tts?: boolean;
   ttsMinHbd?: number;
-  /** Points shop read-aloud messages: read with the boosts when `tts` is on
+  /** Points shop read-aloud messages: read whether `tts` is on or not
    *  (default true). False also stops viewers from buying them. */
   readAloud?: boolean;
 }

@@ -191,14 +191,15 @@ describe('read-aloud messages', () => {
     expect(readReadAloudPacket(enc({ ...ev, type: 'boost' }), SERVER, NOW)).toBeNull();
   });
 
-  it('are spoken with tts on and readAloud not false, whatever the boost minimum', () => {
-    expect(planReadAloud({ timestamp: NOW }, { tts: true }, NOW)).toBe(true);
-    expect(planReadAloud({ timestamp: NOW }, { tts: true, readAloud: true }, NOW)).toBe(true);
-    expect(planReadAloud({ timestamp: NOW }, { tts: true, readAloud: false }, NOW)).toBe(false);
-    expect(planReadAloud({ timestamp: NOW }, { tts: false }, NOW)).toBe(false);
+  it('are spoken unless the host switched them off, whatever the boost settings say', () => {
+    expect(planReadAloud({ timestamp: NOW }, {}, NOW)).toBe(true);
+    expect(planReadAloud({ timestamp: NOW }, { readAloud: true }, NOW)).toBe(true);
+    expect(planReadAloud({ timestamp: NOW }, { readAloud: false }, NOW)).toBe(false);
+    // The viewer paid: reading boosts aloud is off by default and is not asked.
+    expect(planReadAloud({ timestamp: NOW }, alertSettings(undefined), NOW)).toBe(true);
     // A replay a minute later is not news.
-    expect(planReadAloud({ timestamp: NOW }, { tts: true }, NOW + 60_000)).toBe(false);
-    // ttsMinHbd plays no part: the alert settings carry it, planReadAloud ignores it.
+    expect(planReadAloud({ timestamp: NOW }, {}, NOW + 60_000)).toBe(false);
+    // Nor does the boost minimum play a part.
     const a = alertSettings({ alerts: { tts: true, ttsMinHbd: 50 } });
     expect(planReadAloud({ timestamp: NOW }, a, NOW)).toBe(true);
     expect(alertSettings({ alerts: { readAloud: false } }).readAloud).toBe(false);
