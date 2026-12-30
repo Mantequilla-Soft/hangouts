@@ -71,12 +71,14 @@ export function useGoalCelebration(stats: BoostStats, loaded: boolean, onReached
   useEffect(() => {
     // Nothing to compare against until the metadata is in: the first real
     // metadata is the baseline, not news.
-    if (!loaded) return undefined;
+    if (!loaded) { setCelebrating(false); return undefined; }
     const stamp = stats.goalReachedAt;
     const prev = seen.current;
     const fire = goalJustReached(prev.stamp, stamp, prev.first, Date.now());
     seen.current = { first: false, stamp };
-    if (!fire) return undefined;
+    // The stamp changed without a new reach (the host raised the goal while it was
+    // celebrating): the cleanup below took the timer, so end it here.
+    if (!fire) { setCelebrating(false); return undefined; }
     setCelebrating(true);
     onReachedRef.current?.();
     const timer = setTimeout(() => setCelebrating(false), GOAL_CELEBRATION_MS);
