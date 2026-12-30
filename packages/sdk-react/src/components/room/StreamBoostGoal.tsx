@@ -109,8 +109,8 @@ export function BoostAlerts(options: BoostAlertsProps) {
   const { boosts } = useBoosts();
   const { alerts, stats, loaded } = useRoomBoost();
   useBoostAlerts(boosts, alerts, options);
-  // Points shop read-aloud messages, read like a boost (see useReadAloud).
-  useReadAloud({ tts: alerts.tts, readAloud: readAloudOn(alerts) }, {
+  // Points shop read-aloud messages (see useReadAloud).
+  useReadAloud({ readAloud: readAloudOn(alerts) }, {
     muted: options.muted, speechLang: options.speechLang, speechTemplate: options.readAloudTemplate,
   });
   useGoalCelebration(stats, loaded, () => {

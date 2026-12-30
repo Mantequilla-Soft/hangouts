@@ -222,7 +222,7 @@ export const DEFAULT_SHOP_LABELS: ShopLabels = {
   readAloudAlert: '@{name}: {message}',
   readAloudSpeech: '{name} says: {message}',
   readAloudToggle: 'Read-aloud messages paid with points',
-  readAloudHint: 'Read aloud like a boost, whatever the minimum. Needs "Read boosts aloud".',
+  readAloudHint: 'Read aloud like a boost, whatever the minimum.',
   readAloudLocalOnly: 'Kept on this device only: this server does not store the setting yet, so viewers can still buy read-aloud messages.',
   buyMinutes: '+{minutes} min for {points} points',
   buyMinutesBusy: 'Adding time...',

@@ -1047,11 +1047,11 @@ export function StandaloneStudio({ roomName, title, onEndRoom, shareUrl, isPremi
   const boostTiersRef = useRef(roomBoost.tiersOn);
   boostTiersRef.current = roomBoost.tiersOn;
   useBoostAlerts(boostList, roomBoost.alerts);
-  // Read-aloud messages viewers bought with points: spoken when the host reads
-  // boosts aloud (whatever the boost minimum) and has not switched them off.
+  // Read-aloud messages viewers bought with points: spoken unless the
+  // host switched them off, also when boosts are not read aloud.
   const shopText = useMemo(() => resolveShopLabels(shopLabels), [shopLabels]);
   const readAlouds = useReadAloud(
-    { tts: roomBoost.alerts.tts, readAloud: readAloudOn(roomBoost.alerts) },
+    { readAloud: readAloudOn(roomBoost.alerts) },
     { speechTemplate: shopText.readAloudSpeech },
   );
   useGoalCelebration(roomBoost.stats, roomBoost.loaded, () => {

@@ -326,16 +326,17 @@ export interface BountyPacket { type: 'bounty'; bounty: Bounty }
 export const READALOUD_FRESH_MS = 60_000;
 
 /**
- * Speak a read-aloud message? Only when the host reads boosts aloud and has
- * not switched read-aloud messages off. The boost minimum (ttsMinHbd) does
- * not apply: the viewer paid the shop's price. A stale one (a replay) never.
+ * Speak a read-aloud message? Unless the host switched read-aloud messages off
+ * (the shop then does not sell them). Reading boosts aloud (`tts`, off by
+ * default) and its minimum are about boosts: they play no part here, or a
+ * viewer pays for a message that nobody hears. A stale one (a replay) never.
  */
 export function planReadAloud(
   event: { timestamp?: number },
-  settings: { tts: boolean; readAloud?: boolean },
+  settings: { readAloud?: boolean },
   now = Date.now(),
 ): boolean {
-  if (!settings.tts || settings.readAloud === false) return false;
+  if (settings.readAloud === false) return false;
   return !(typeof event.timestamp === 'number' && now - event.timestamp >= READALOUD_FRESH_MS);
 }
 

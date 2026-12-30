@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { speakBoost } from '../lib/boostChime.js';
+import { hasVoice, playBoostChime, speakBoost } from '../lib/boostChime.js';
 import { readReadAloudPacket } from '../lib/dataTrust.js';
 import { fillLabel } from '../lib/liveLabels.js';
 import { planReadAloud, type ReadAloudEvent } from '../lib/pointsShop.js';
@@ -24,12 +24,12 @@ const spoken = new Set<string>();
 /**
  * Read-aloud messages a viewer bought in the points shop, from the `boost`
  * topic (server only, lib/dataTrust.ts). Each new one is spoken with the
- * boost voice when the host reads boosts aloud and has not switched these
- * off (planReadAloud), and stays in the returned list for a few seconds so
+ * boost voice unless the host switched these off (planReadAloud); a browser
+ * without a voice plays the boost sound instead. It stays in the returned list for a few seconds so
  * the studio can show it.
  */
 export function useReadAloud(
-  settings: { tts: boolean; readAloud?: boolean },
+  settings: { readAloud?: boolean },
   options: ReadAloudOptions = {},
 ): ReadAloudEvent[] {
   const [recent, setRecent] = useState<ReadAloudEvent[]>([]);
@@ -38,12 +38,16 @@ export function useReadAloud(
   const optionsRef = useRef(options);
   optionsRef.current = options;
 
+  // Asking makes the browser load its voices, so they are there for the first message.
+  useEffect(() => { hasVoice(); }, []);
+
   useServerTopic('boost', (payload, from) => {
     const event = readReadAloudPacket(payload, from);
     if (!event || spoken.has(event.id)) return;
     spoken.add(event.id);
     const o = optionsRef.current;
     if (!o.muted && planReadAloud(event, settingsRef.current)) {
+      if (!hasVoice()) playBoostChime('boost', 1);
       speakBoost(fillLabel(o.speechTemplate ?? DEFAULT_SHOP_LABELS.readAloudSpeech, { name: event.sender, message: event.message }), o.speechLang);
     }
     setRecent((l) => [...l.filter((e) => e.id !== event.id), event].slice(-3));
