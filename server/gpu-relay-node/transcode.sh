@@ -99,7 +99,12 @@ if [ "$LAYERS" -gt 1 ]; then
   HEIGHT=("min(ih,$MAXH)" 'trunc(ih*2/3/2)*2' 'trunc(ih/3/2)*2')
   SHARE=(100 45 13)
   RTP="rtpflags=skip_rtcp"
-  U="?pkt_size=1150"
+  # ffmpeg writes a frame's packets all at once, and the sender's socket holds
+  # only some 180 of them (the kernel's limit): of a big 1080p frame the rest
+  # was lost before it was ever sent, which froze the picture for viewers. So
+  # the video goes out at 40 Mbit/s at most, in bursts of 50 KB: a 300 KB
+  # frame takes 50 ms.
+  U="?pkt_size=1150&bitrate=40000000&burst_bits=400000"
   # One output, several destinations: each quality and the sound to the
   # sender as RTP, and the same encodes as HLS (an HLS failure leaves the
   # stream alone). Each HLS quality needs its own AAC encode (a:1 on). The
@@ -109,7 +114,7 @@ if [ "$LAYERS" -gt 1 ]; then
   MAPS=(-map '[v0]')
   RATES=$(rate "$KBPS" 0)
   ACODECS=(-c:a:0 libopus -c:a:1 aac)
-  TEE="[f=rtp:select=\'v:0\':$RTP]rtp://127.0.0.1:$P$U"
+  TEE="[f=rtp:select=\'v:0\':$RTP]udp://127.0.0.1:$P$U"
   SEL='v:0'
   VMAP='v:0,a:0'
   VIDEO="127.0.0.1:$P"
@@ -118,7 +123,7 @@ if [ "$LAYERS" -gt 1 ]; then
     MAPS+=(-map "[v$i]")
     RATES+=" $(rate $((KBPS * SHARE[i] / 100)) $i)"
     ACODECS+=(-c:a:$((i + 1)) aac)
-    TEE+="|[f=rtp:select=\'v:$i\':$RTP]rtp://127.0.0.1:$((P + i))$U"
+    TEE+="|[f=rtp:select=\'v:$i\':$RTP]udp://127.0.0.1:$((P + i))$U"
     SEL+=",v:$i"
     VMAP+=" v:$i,a:$i"
     VIDEO+=",127.0.0.1:$((P + i))"
@@ -127,7 +132,7 @@ if [ "$LAYERS" -gt 1 ]; then
   # The sound: once for the sender (Opus), once per HLS quality (AAC).
   for ((i = 0; i <= LAYERS; i++)); do MAPS+=(-map 0:a:0); done
   for ((i = 1; i <= LAYERS; i++)); do SEL+=",a:$i"; done
-  TEE+="|[f=rtp:select=\'a:0\':$RTP]rtp://127.0.0.1:$((P + LAYERS))$U"
+  TEE+="|[f=rtp:select=\'a:0\':$RTP]rtp://127.0.0.1:$((P + LAYERS))?pkt_size=1150"
   TEE+="|[f=hls:select=\'$SEL\':onfail=ignore:hls_time=2:hls_list_size=6"
   TEE+=":hls_flags=independent_segments+delete_segments+temp_file:master_pl_name=master.m3u8"
   TEE+=":hls_segment_filename=$D/${PFX}_%v_%05d.ts:var_stream_map=\'$VMAP\']$D/v%v.m3u8"

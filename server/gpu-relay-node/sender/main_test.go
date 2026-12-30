@@ -190,3 +190,14 @@ func TestTheAPISayingNoStopsTheUploads(t *testing.T) {
 		t.Fatal("went on after a 404")
 	}
 }
+
+func TestPacketsLostOnTheWayInAreCounted(t *testing.T) {
+	c := lossCounter{logged: time.Now()} // logged just now: only count
+	for _, seq := range []uint16{65533, 65534, 1, 0, 2, 5} {
+		c.see("f", seq)
+	}
+	// 65535 and 0 went missing (0 came late, a late one is not a new gap), then 3 and 4.
+	if c.lost != 4 {
+		t.Fatalf("lost %d, want 4", c.lost)
+	}
+}
